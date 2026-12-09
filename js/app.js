@@ -10,10 +10,12 @@ import { clearModelCache, getCacheStats } from "./storage.js";
 
 const HISTORY_KEY = "cohere_nano_transcript_history_v1";
 const PREFS_KEY = "cohere_nano_prefs_v1";
+const PLAYBACK_SPEEDS = [1, 1.25, 1.5, 2];
 
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  infoJumpBtn: $("infoJumpBtn"),
   statusPill: $("statusPill"),
   statusDot: $("statusDot"),
   statusText: $("statusText"),
@@ -32,6 +34,7 @@ const els = {
   dismissErrorBtn: $("dismissErrorBtn"),
 
   dropZone: $("dropZone"),
+  visualizerWrap: $("visualizerWrap"),
   waveformCanvas: $("waveformCanvas"),
   recordTimer: $("recordTimer"),
   recordBtn: $("recordBtn"),
@@ -44,9 +47,19 @@ const els = {
 
   audioStrip: $("audioStrip"),
   audioName: $("audioName"),
-  audioDuration: $("audioDuration"),
   audioPlayer: $("audioPlayer"),
   retranscribeBtn: $("retranscribeBtn"),
+  playPauseBtn: $("playPauseBtn"),
+  playIcon: $("playIcon"),
+  pauseIcon: $("pauseIcon"),
+  skipBackBtn: $("skipBackBtn"),
+  skipFwdBtn: $("skipFwdBtn"),
+  seekTrack: $("seekTrack"),
+  seekFill: $("seekFill"),
+  seekThumb: $("seekThumb"),
+  audioCurrentTime: $("audioCurrentTime"),
+  audioDuration: $("audioDuration"),
+  speedBtn: $("speedBtn"),
 
   transcriptBadges: $("transcriptBadges"),
   cancelBtn: $("cancelBtn"),
@@ -55,10 +68,14 @@ const els = {
   clearTranscriptBtn: $("clearTranscriptBtn"),
   transcribeStatus: $("transcribeStatus"),
   transcribeStatusText: $("transcribeStatusText"),
+  transcribeEta: $("transcribeEta"),
+  chunkProgressBar: $("chunkProgressBar"),
+  chunkProgressFill: $("chunkProgressFill"),
   transcriptOutput: $("transcriptOutput"),
   segmentsWrap: $("segmentsWrap"),
   segmentsList: $("segmentsList"),
 
+  aboutPanel: $("aboutPanel"),
   enginePanel: $("enginePanel"),
   cacheSizeSummary: $("cacheSizeSummary"),
   backendSelect: $("backendSelect"),
@@ -93,6 +110,10 @@ const state = {
   recorder: null,
   timerInterval: null,
   waveBars: new Array(72).fill(0.05),
+  playbackProgress: 0, // 0..1
+  playbackRaf: null,
+  speedIndex: 0,
+  isScrubbing: false,
   wakeLock: null,
 };
 
@@ -105,10 +126,30 @@ function formatBytes(bytes) {
 }
 
 function formatTime(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const mins = Math.floor(s / 60);
+  if (!Number.isFinite(sec) || sec < 0) return "00:00";
+  const s = Math.floor(sec);
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
   const rem = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  }
   return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function formatEta(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 1) return "";
+  if (seconds < 60) return `~${Math.ceil(seconds)}s left`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.ceil(seconds % 60);
+  return `~${m}m ${s}s left`;
+}
+
+function countWords(text) {
+  if (!text) return 0;
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
 }
 
 function showError(message) {
@@ -237,6 +278,7 @@ function renderHistory() {
       renderBadges([
         item.language ? { text: LANGUAGE_NAMES[item.language] || item.language, cls: "accent" } : null,
         item.durationSec ? { text: `${item.durationSec.toFixed(1)}s` } : null,
+        { text: `${countWords(item.text)} words` },
       ]);
       els.segmentsWrap.classList.add("hidden");
     });
@@ -248,7 +290,7 @@ function renderHistory() {
 
 // --- Waveform Drawing ---
 
-function drawWaveform(bars, active = false) {
+function drawWaveform(bars, { recording = false, progress = 0 } = {}) {
   const canvas = els.waveformCanvas;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const rect = canvas.getBoundingClientRect();
@@ -278,8 +320,7 @@ function drawWaveform(bars, active = false) {
   const barW = Math.max(2 * dpr, (usableW - gap * (count - 1)) / count);
   const maxH = height * 0.78;
   const minH = 4 * dpr;
-
-  ctx.fillStyle = active ? "#ff5a36" : "rgba(255, 255, 255, 0.24)";
+  const playedBars = recording ? count : progress * count;
 
   for (let i = 0; i < count; i++) {
     const amp = Math.max(0.03, Math.min(1, bars[i]));
@@ -287,6 +328,14 @@ function drawWaveform(bars, active = false) {
     const x = padX + i * (barW + gap);
     const y = (height - h) / 2;
     const r = Math.min(barW / 2, h / 2);
+
+    if (recording) {
+      ctx.fillStyle = "#ff5a36";
+    } else if (progress > 0 && i < playedBars) {
+      ctx.fillStyle = "#ff6b4a";
+    } else {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
+    }
 
     ctx.beginPath();
     if (ctx.roundRect) {
@@ -314,7 +363,180 @@ function computeStaticWaveform(pcm, barCount = 72) {
     bars[b] = peak;
     if (peak > maxPeak) maxPeak = peak;
   }
-  return bars.map((v) => Math.max(0.05, v / maxPeak));
+  return bars.map((v) => Math.max(0.06, v / maxPeak));
+}
+
+// --- Custom Studio Audio Player ---
+
+function getAudioDurationSec() {
+  const dur = els.audioPlayer.duration;
+  if (Number.isFinite(dur) && dur > 0) return dur;
+  return state.currentAudio?.durationSec || 0;
+}
+
+function syncPlayerUi(overrideProgress = null) {
+  const dur = getAudioDurationSec();
+  const cur =
+    overrideProgress != null ? overrideProgress * dur : els.audioPlayer.currentTime || 0;
+  const ratio = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+  state.playbackProgress = ratio;
+
+  const pct = `${(ratio * 100).toFixed(2)}%`;
+  els.seekFill.style.width = pct;
+  els.seekThumb.style.left = pct;
+  els.seekTrack.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+  els.audioCurrentTime.textContent = formatTime(cur);
+  els.audioDuration.textContent = formatTime(dur);
+
+  if (!state.recording && state.currentAudio) {
+    els.recordTimer.textContent = els.audioPlayer.paused && cur === 0
+      ? formatTime(dur)
+      : `${formatTime(cur)} / ${formatTime(dur)}`;
+    drawWaveform(state.waveBars, { recording: false, progress: ratio });
+  }
+}
+
+function setPlayButtonState(playing) {
+  els.playIcon.classList.toggle("hidden", playing);
+  els.pauseIcon.classList.toggle("hidden", !playing);
+  els.playPauseBtn.setAttribute("aria-label", playing ? "Pause audio" : "Play audio");
+}
+
+function startPlaybackLoop() {
+  if (state.playbackRaf) cancelAnimationFrame(state.playbackRaf);
+  const tick = () => {
+    if (!state.isScrubbing) syncPlayerUi();
+    if (!els.audioPlayer.paused && !els.audioPlayer.ended) {
+      state.playbackRaf = requestAnimationFrame(tick);
+    } else {
+      state.playbackRaf = null;
+    }
+  };
+  state.playbackRaf = requestAnimationFrame(tick);
+}
+
+function seekToFraction(frac) {
+  const dur = getAudioDurationSec();
+  if (!dur) return;
+  const clamped = Math.max(0, Math.min(1, frac));
+  els.audioPlayer.currentTime = clamped * dur;
+  syncPlayerUi(clamped);
+}
+
+function seekToSeconds(sec, autoPlay = false) {
+  const dur = getAudioDurationSec();
+  if (!dur) return;
+  const clamped = Math.max(0, Math.min(dur, sec));
+  els.audioPlayer.currentTime = clamped;
+  syncPlayerUi(clamped / dur);
+  if (autoPlay) {
+    els.audioPlayer.play().catch(() => {});
+  }
+}
+
+function attachScrubHandler(element) {
+  const calcFraction = (clientX) => {
+    const rect = element.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  };
+
+  element.addEventListener("pointerdown", (ev) => {
+    if (!state.currentAudio || state.recording) return;
+    ev.preventDefault();
+    state.isScrubbing = true;
+    element.classList.add("dragging");
+    element.setPointerCapture?.(ev.pointerId);
+    const frac = calcFraction(ev.clientX);
+    syncPlayerUi(frac);
+  });
+
+  element.addEventListener("pointermove", (ev) => {
+    if (!state.isScrubbing) return;
+    const frac = calcFraction(ev.clientX);
+    syncPlayerUi(frac);
+  });
+
+  const finishScrub = (ev) => {
+    if (!state.isScrubbing) return;
+    state.isScrubbing = false;
+    element.classList.remove("dragging");
+    const frac = calcFraction(ev.clientX);
+    seekToFraction(frac);
+  };
+
+  element.addEventListener("pointerup", finishScrub);
+  element.addEventListener("pointercancel", finishScrub);
+}
+
+function initCustomPlayer() {
+  const audio = els.audioPlayer;
+
+  els.playPauseBtn.addEventListener("click", () => {
+    if (!state.currentAudio) return;
+    if (audio.paused || audio.ended) {
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  });
+
+  els.skipBackBtn.addEventListener("click", () => {
+    if (!state.currentAudio) return;
+    seekToSeconds((audio.currentTime || 0) - 10);
+  });
+
+  els.skipFwdBtn.addEventListener("click", () => {
+    if (!state.currentAudio) return;
+    seekToSeconds((audio.currentTime || 0) + 10);
+  });
+
+  els.speedBtn.addEventListener("click", () => {
+    state.speedIndex = (state.speedIndex + 1) % PLAYBACK_SPEEDS.length;
+    const rate = PLAYBACK_SPEEDS[state.speedIndex];
+    audio.playbackRate = rate;
+    els.speedBtn.textContent = `${rate}×`;
+  });
+
+  els.seekTrack.addEventListener("keydown", (ev) => {
+    if (!state.currentAudio) return;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      seekToSeconds((audio.currentTime || 0) - 5);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      seekToSeconds((audio.currentTime || 0) + 5);
+    } else if (ev.key === " ") {
+      ev.preventDefault();
+      els.playPauseBtn.click();
+    }
+  });
+
+  attachScrubHandler(els.seekTrack);
+  attachScrubHandler(els.visualizerWrap);
+
+  audio.addEventListener("play", () => {
+    setPlayButtonState(true);
+    startPlaybackLoop();
+  });
+
+  audio.addEventListener("pause", () => {
+    setPlayButtonState(false);
+    syncPlayerUi();
+  });
+
+  audio.addEventListener("ended", () => {
+    setPlayButtonState(false);
+    syncPlayerUi(0);
+  });
+
+  audio.addEventListener("loadedmetadata", () => {
+    audio.playbackRate = PLAYBACK_SPEEDS[state.speedIndex];
+    syncPlayerUi();
+  });
+
+  audio.addEventListener("timeupdate", () => {
+    if (!state.isScrubbing && audio.paused) syncPlayerUi();
+  });
 }
 
 // --- Transcript UI ---
@@ -359,6 +581,8 @@ function renderSegments(segments) {
     if (!seg.text) continue;
     const row = document.createElement("div");
     row.className = "segment-item";
+    row.title = `Jump to ${formatTime(seg.startSec)}`;
+    row.addEventListener("click", () => seekToSeconds(seg.startSec, true));
 
     const time = document.createElement("span");
     time.className = "segment-time mono";
@@ -378,7 +602,6 @@ async function copyTextToClipboard(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
-    // Fallback for older iOS Safari contexts
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
@@ -391,7 +614,7 @@ async function copyTextToClipboard(text, btn) {
   }
   if (btn) {
     const orig = btn.textContent;
-    btn.textContent = "Copied";
+    btn.textContent = "Copied ✓";
     setTimeout(() => {
       btn.textContent = orig;
     }, 1500);
@@ -429,13 +652,13 @@ async function refreshDiagnostics() {
         : "WASM · CPU";
 
     if (check.cached) {
-      els.modelTitle.textContent = `Model cached on device (${backendLabel})`;
-      els.modelDesc.textContent = `Stored locally (${sizeText}). Load instantly without downloading.`;
+      els.modelTitle.textContent = `Model saved on device (${backendLabel})`;
+      els.modelDesc.textContent = `Cached locally (${sizeText}) — loads instantly without re-downloading.`;
       els.loadModelBtn.textContent = "Load Model";
       setStatusPill("", "Cached");
     } else {
       els.modelTitle.textContent = `Cohere Transcribe 2 Nano (${backendLabel})`;
-      els.modelDesc.textContent = `One-time ${sizeText} download, then cached locally on your device.`;
+      els.modelDesc.textContent = `One-time ${sizeText} download, then saved on your device for private offline use.`;
       els.loadModelBtn.textContent = `Download (${sizeText})`;
       setStatusPill("", "Not Loaded");
     }
@@ -507,19 +730,26 @@ function setCurrentAudio({ pcm, name, durationSec, blob }) {
   if (state.currentAudio?.url) {
     URL.revokeObjectURL(state.currentAudio.url);
   }
+  els.audioPlayer.pause();
+  setPlayButtonState(false);
+
   const wavBlob = blob || encodeWav(pcm, SAMPLE_RATE);
   const url = URL.createObjectURL(wavBlob);
   state.currentAudio = { pcm, name, durationSec, url };
+  state.playbackProgress = 0;
 
   els.audioName.textContent = name;
   els.audioDuration.textContent = formatTime(durationSec);
+  els.audioCurrentTime.textContent = "00:00";
   els.audioPlayer.src = url;
+  els.audioPlayer.playbackRate = PLAYBACK_SPEEDS[state.speedIndex];
   els.audioStrip.classList.remove("hidden");
+  els.visualizerWrap.classList.add("seekable");
   els.recordTimer.textContent = formatTime(durationSec);
   els.recordTimer.classList.remove("recording");
 
   state.waveBars = computeStaticWaveform(pcm);
-  drawWaveform(state.waveBars, false);
+  syncPlayerUi(0);
 }
 
 async function runTranscription(pcm, sourceName) {
@@ -538,10 +768,15 @@ async function runTranscription(pcm, sourceName) {
   els.sampleBtn.disabled = true;
   els.transcribeStatus.classList.remove("hidden");
   els.transcribeStatusText.textContent = "Extracting audio features…";
+  els.transcribeEta.textContent = "";
+  els.chunkProgressBar.classList.add("hidden");
+  els.chunkProgressFill.style.width = "0%";
   setStatusPill("busy", "Transcribing…");
   renderBadges([]);
   els.segmentsWrap.classList.add("hidden");
   await acquireWakeLock();
+
+  const startedAt = performance.now();
 
   try {
     const result = await engine.transcribe(pcm, {
@@ -549,9 +784,19 @@ async function runTranscription(pcm, sourceName) {
       mode: state.mode,
       onProgress: ({ chunkIndex, totalChunks }) => {
         if (totalChunks > 1) {
-          els.transcribeStatusText.textContent = `Transcribing chunk ${chunkIndex + 1} of ${totalChunks}…`;
+          const pct = Math.round((chunkIndex / totalChunks) * 100);
+          els.chunkProgressBar.classList.remove("hidden");
+          els.chunkProgressFill.style.width = `${Math.max(3, pct)}%`;
+          els.transcribeStatusText.textContent = `Transcribing part ${chunkIndex + 1} of ${totalChunks}…`;
+          if (chunkIndex > 0) {
+            const elapsedSec = (performance.now() - startedAt) / 1000;
+            const secPerChunk = elapsedSec / chunkIndex;
+            const remainingSec = secPerChunk * (totalChunks - chunkIndex);
+            els.transcribeEta.textContent = formatEta(remainingSec);
+          }
         } else {
           els.transcribeStatusText.textContent = "Decoding speech on-device…";
+          els.transcribeEta.textContent = "";
         }
       },
       onPartial: ({ text, language }) => {
@@ -573,6 +818,10 @@ async function runTranscription(pcm, sourceName) {
       });
     }
     badges.push({ text: state.mode === "clean" ? "Clean" : "Verbatim" });
+    const wc = countWords(result.text);
+    if (wc > 0) {
+      badges.push({ text: `${wc.toLocaleString()} ${wc === 1 ? "word" : "words"}` });
+    }
     if (result.realtimeFactor > 0) {
       badges.push({
         text: `${result.realtimeFactor.toFixed(1)}× realtime · ${(result.elapsedMs / 1000).toFixed(2)}s`,
@@ -618,7 +867,6 @@ async function toggleRecording() {
   clearError();
 
   if (state.recording) {
-    // Stop recording and transcribe
     state.recording = false;
     els.recordBtn.classList.remove("recording");
     els.recordBtn.setAttribute("aria-label", "Start recording");
@@ -642,7 +890,7 @@ async function toggleRecording() {
         durationSec: rec.durationSec,
         blob: rec.wavBlob,
       });
-      els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+      els.captureHint.textContent = "Tap record, pick a Voice Memo or audio file, or drop audio here.";
       await runTranscription(rec.pcm, "Microphone");
     } catch (err) {
       showError(`Recording error: ${err?.message || err}`);
@@ -651,15 +899,17 @@ async function toggleRecording() {
     return;
   }
 
-  // Start recording
+  // Stop any playing preview before starting mic
+  els.audioPlayer.pause();
+
   state.waveBars = new Array(72).fill(0.05);
-  drawWaveform(state.waveBars, true);
+  drawWaveform(state.waveBars, { recording: true });
 
   const recorder = new MicRecorder({
     onLevel: (level) => {
       state.waveBars.shift();
       state.waveBars.push(Math.max(0.06, level));
-      drawWaveform(state.waveBars, true);
+      drawWaveform(state.waveBars, { recording: true });
     },
   });
 
@@ -667,11 +917,12 @@ async function toggleRecording() {
     await recorder.start();
     state.recorder = recorder;
     state.recording = true;
+    els.visualizerWrap.classList.remove("seekable");
     els.recordBtn.classList.add("recording");
     els.recordBtn.setAttribute("aria-label", "Stop recording");
     els.recordTimer.textContent = "00:00";
     els.recordTimer.classList.add("recording");
-    els.captureHint.textContent = "Recording… tap the stop square when finished.";
+    els.captureHint.textContent = "Recording… tap the red square when finished.";
     await acquireWakeLock();
 
     state.timerInterval = setInterval(() => {
@@ -681,7 +932,7 @@ async function toggleRecording() {
     }, 200);
   } catch (err) {
     showError(err?.message || String(err));
-    drawWaveform(state.waveBars, false);
+    drawWaveform(state.waveBars, { recording: false, progress: state.playbackProgress });
   }
 }
 
@@ -700,10 +951,10 @@ async function handleAudioFile(file) {
       name: file.name,
       durationSec: decoded.durationSec,
     });
-    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    els.captureHint.textContent = "Tap record, pick a Voice Memo or audio file, or drop audio here.";
     await runTranscription(decoded.pcm, file.name);
   } catch (err) {
-    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    els.captureHint.textContent = "Tap record, pick a Voice Memo or audio file, or drop audio here.";
     showError(`Could not decode audio file: ${err?.message || err}`);
   }
 }
@@ -725,20 +976,42 @@ async function handleTrySample() {
       durationSec: decoded.durationSec,
       blob: new Blob([arrayBuffer], { type: "audio/wav" }),
     });
-    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    els.captureHint.textContent = "Tap record, pick a Voice Memo or audio file, or drop audio here.";
     await runTranscription(decoded.pcm, "Sample Clip");
   } catch (err) {
-    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    els.captureHint.textContent = "Tap record, pick a Voice Memo or audio file, or drop audio here.";
     showError(`Could not load sample audio: ${err?.message || err}`);
   } finally {
     els.sampleBtn.disabled = false;
   }
 }
 
+// --- Mobile Double-Tap Zoom Guard ---
+
+function installMobileTouchGuard() {
+  // CSS `touch-action: manipulation` handles modern iOS/Android; this lightweight fallback
+  // prevents double-tap zoom on older iOS WebKit while keeping text selection inside transcripts.
+  let lastTouchEnd = 0;
+  document.addEventListener(
+    "touchend",
+    (ev) => {
+      if (ev.target?.closest?.("#transcriptOutput")) return;
+      const now = Date.now();
+      if (now - lastTouchEnd <= 300) {
+        ev.preventDefault();
+      }
+      lastTouchEnd = now;
+    },
+    { passive: false }
+  );
+}
+
 // --- Event Wiring & Init ---
 
 function initControls() {
   loadPrefs();
+  initCustomPlayer();
+  installMobileTouchGuard();
 
   // Languages
   els.languageSelect.innerHTML = "";
@@ -785,7 +1058,12 @@ function initControls() {
     await refreshDiagnostics();
   });
 
-  // Buttons
+  // Header quick buttons
+  els.infoJumpBtn.addEventListener("click", () => {
+    els.aboutPanel.open = true;
+    els.aboutPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
   els.statusPill.addEventListener("click", () => {
     els.enginePanel.open = !els.enginePanel.open;
     els.statusPill.setAttribute("aria-expanded", String(els.enginePanel.open));
@@ -884,10 +1162,13 @@ function initControls() {
   });
 
   window.addEventListener("resize", () => {
-    drawWaveform(state.waveBars, state.recording);
+    drawWaveform(state.waveBars, {
+      recording: state.recording,
+      progress: state.playbackProgress,
+    });
   });
 
-  drawWaveform(state.waveBars, false);
+  drawWaveform(state.waveBars, { recording: false, progress: 0 });
   renderHistory();
 }
 
