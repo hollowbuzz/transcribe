@@ -256,13 +256,50 @@
             <button id="copyBtn" class="btn btn-small btn-secondary" type="button" disabled>
               Copy
             </button>
-            <button id="downloadTxtBtn" class="btn btn-small btn-ghost" type="button" disabled>
+            <button id="downloadTxtBtn" class="btn btn-small btn-ghost" type="button" disabled title="Download plain text">
               .txt
+            </button>
+            <button id="downloadSrtBtn" class="btn btn-small btn-ghost" type="button" disabled title="Download SRT subtitles">
+              .srt
+            </button>
+            <button id="downloadVttBtn" class="btn btn-small btn-ghost" type="button" disabled title="Download WebVTT subtitles">
+              .vtt
             </button>
             <button id="clearTranscriptBtn" class="btn btn-small btn-ghost" type="button" disabled>
               Clear
             </button>
           </div>
+        </div>
+
+        <!-- Text vs Video-Style Subtitles Switcher -->
+        <div class="view-tabs hidden" id="viewTabs" role="tablist" aria-label="Transcript view">
+          <button
+            id="tabTextBtn"
+            type="button"
+            class="view-tab active"
+            role="tab"
+            aria-selected="true"
+            data-view="text"
+          >
+            Text
+          </button>
+          <button
+            id="tabSubtitlesBtn"
+            type="button"
+            class="view-tab"
+            role="tab"
+            aria-selected="false"
+            data-view="subtitles"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2"/>
+              <line x1="6" y1="12" x2="10" y2="12"/>
+              <line x1="14" y1="12" x2="18" y2="12"/>
+              <line x1="6" y1="16" x2="14" y2="16"/>
+            </svg>
+            <span>Subtitles</span>
+            <span class="tab-count mono" id="subtitleCount">0</span>
+          </button>
         </div>
 
         <div class="transcribe-status hidden" id="transcribeStatus">
@@ -276,6 +313,7 @@
           </div>
         </div>
 
+        <!-- Plain Text View -->
         <div
           id="transcriptOutput"
           class="transcript-body empty"
@@ -283,9 +321,73 @@
           aria-live="polite"
         >Your on-device transcript will appear here.</div>
 
-        <div id="segmentsWrap" class="segments-wrap hidden">
-          <div class="segments-title">Timestamped Parts</div>
-          <div id="segmentsList" class="segments-list"></div>
+        <!-- Video-Style Subtitles View -->
+        <div id="subtitlesView" class="subtitles-view hidden">
+          <div class="subtitle-stage">
+            <div class="stage-top">
+              <span class="stage-time mono" id="stageTime">00:00 → 00:00</span>
+              <span class="stage-counter mono" id="stageCounter">—</span>
+              <button
+                id="autoScrollBtn"
+                type="button"
+                class="stage-chip active"
+                aria-pressed="true"
+                title="Automatically scroll cue list during playback"
+              >
+                Auto-scroll
+              </button>
+            </div>
+
+            <div class="stage-caption-area">
+              <div id="stageCurrentCue" class="stage-caption" dir="auto">
+                Tap Play or pick any timestamp below
+              </div>
+              <div id="stageNextCue" class="stage-next" dir="auto"></div>
+            </div>
+
+            <div class="stage-controls">
+              <button id="stagePrevBtn" class="stage-ctrl-btn" type="button" aria-label="Previous subtitle" title="Previous subtitle">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="19,20 9,12 19,4"/>
+                  <rect x="5" y="4" width="2.5" height="16" rx="1"/>
+                </svg>
+              </button>
+              <button id="stagePlayBtn" class="stage-play-btn" type="button" aria-label="Play audio">
+                <svg id="stagePlayIcon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6,4 20,12 6,20"/>
+                </svg>
+                <svg id="stagePauseIcon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <rect x="6" y="4" width="4" height="16" rx="1"/>
+                  <rect x="14" y="4" width="4" height="16" rx="1"/>
+                </svg>
+                <span id="stagePlayLabel">Play</span>
+              </button>
+              <button id="stageNextBtn" class="stage-ctrl-btn" type="button" aria-label="Next subtitle" title="Next subtitle">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="5,4 15,12 5,20"/>
+                  <rect x="16.5" y="4" width="2.5" height="16" rx="1"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="stage-progress-track">
+              <div class="stage-progress-fill" id="stageProgressFill"></div>
+            </div>
+          </div>
+
+          <div class="cue-list-header">
+            <span class="segments-title">Tap any timestamp to jump</span>
+            <div class="cue-download-row">
+              <button id="subDownloadSrtBtn" class="btn btn-small btn-secondary" type="button">
+                Download .srt
+              </button>
+              <button id="subDownloadVttBtn" class="btn btn-small btn-ghost" type="button">
+                Download .vtt
+              </button>
+            </div>
+          </div>
+
+          <div id="cueList" class="cue-list" role="list"></div>
         </div>
       </section>
 

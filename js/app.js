@@ -15,6 +15,13 @@ import {
   splitAudioIntoChunks,
 } from "./audio.js";
 import { clearModelCache, getCacheStats } from "./storage.js";
+import {
+  buildSubtitleCues,
+  findActiveCueIndex,
+  formatCueLabel,
+  formatSrt,
+  formatVtt,
+} from "./subtitles.js";
 
 const HISTORY_KEY = "cohere_nano_transcript_history_v1";
 const DRAFT_KEY = "cohere_nano_transcript_draft_v1";
@@ -83,15 +90,35 @@ const els = {
   cancelBtn: $("cancelBtn"),
   copyBtn: $("copyBtn"),
   downloadTxtBtn: $("downloadTxtBtn"),
+  downloadSrtBtn: $("downloadSrtBtn"),
+  downloadVttBtn: $("downloadVttBtn"),
   clearTranscriptBtn: $("clearTranscriptBtn"),
+  viewTabs: $("viewTabs"),
+  tabTextBtn: $("tabTextBtn"),
+  tabSubtitlesBtn: $("tabSubtitlesBtn"),
+  subtitleCount: $("subtitleCount"),
   transcribeStatus: $("transcribeStatus"),
   transcribeStatusText: $("transcribeStatusText"),
   transcribeEta: $("transcribeEta"),
   chunkProgressBar: $("chunkProgressBar"),
   chunkProgressFill: $("chunkProgressFill"),
   transcriptOutput: $("transcriptOutput"),
-  segmentsWrap: $("segmentsWrap"),
-  segmentsList: $("segmentsList"),
+  subtitlesView: $("subtitlesView"),
+  stageTime: $("stageTime"),
+  stageCounter: $("stageCounter"),
+  autoScrollBtn: $("autoScrollBtn"),
+  stageCurrentCue: $("stageCurrentCue"),
+  stageNextCue: $("stageNextCue"),
+  stagePrevBtn: $("stagePrevBtn"),
+  stagePlayBtn: $("stagePlayBtn"),
+  stagePlayIcon: $("stagePlayIcon"),
+  stagePauseIcon: $("stagePauseIcon"),
+  stagePlayLabel: $("stagePlayLabel"),
+  stageNextBtn: $("stageNextBtn"),
+  stageProgressFill: $("stageProgressFill"),
+  subDownloadSrtBtn: $("subDownloadSrtBtn"),
+  subDownloadVttBtn: $("subDownloadVttBtn"),
+  cueList: $("cueList"),
 
   aboutPanel: $("aboutPanel"),
   enginePanel: $("enginePanel"),
@@ -126,6 +153,11 @@ const state = {
   activePrecision: null,
   currentAudio: null, // { pcm: Float32Array, name: string, durationSec: number, url: string }
   currentTranscript: "",
+  cues: [], // Array<{ id, startSec, endSec, text }>
+  cueEls: [], // DOM nodes matching cues
+  activeCueIndex: -1,
+  activeView: "text", // "text" | "subtitles"
+  autoScrollCues: true,
   recorder: null,
   timerInterval: null,
   waveBars: new Array(72).fill(0.05),
@@ -259,7 +291,12 @@ function restoreDraftIfPresent() {
   const draft = loadDraft();
   if (!draft?.text?.trim()) return;
   setTranscriptText(draft.text);
-  renderSegments(draft.segments || []);
+  const cues = draft.cues?.length
+    ? draft.cues
+    : draft.segments?.length
+      ? buildSubtitleCues(draft.segments)
+      : [];
+  setSubtitles(cues);
   const badges = [];
   if (draft.language) {
     badges.push({ text: LANGUAGE_NAMES[draft.language] || draft.language, cls: "accent" });
@@ -334,12 +371,12 @@ function renderHistory() {
     textEl.title = "Click to view in transcript panel";
     textEl.addEventListener("click", () => {
       setTranscriptText(item.text);
+      setSubtitles(item.cues || []);
       renderBadges([
         item.language ? { text: LANGUAGE_NAMES[item.language] || item.language, cls: "accent" } : null,
         item.durationSec ? { text: `${item.durationSec.toFixed(1)}s` } : null,
         { text: `${countWords(item.text)} words` },
       ]);
-      els.segmentsWrap.classList.add("hidden");
     });
 
     el.append(head, textEl);
@@ -453,12 +490,20 @@ function syncPlayerUi(overrideProgress = null) {
       : `${formatTime(cur)} / ${formatTime(dur)}`;
     drawWaveform(state.waveBars, { recording: false, progress: ratio });
   }
+
+  // Keep the video-style subtitle stage & active cue highlight synced with playback
+  syncSubtitlesAtTime(cur, ratio);
 }
 
 function setPlayButtonState(playing) {
   els.playIcon.classList.toggle("hidden", playing);
   els.pauseIcon.classList.toggle("hidden", !playing);
   els.playPauseBtn.setAttribute("aria-label", playing ? "Pause audio" : "Play audio");
+
+  els.stagePlayIcon.classList.toggle("hidden", playing);
+  els.stagePauseIcon.classList.toggle("hidden", !playing);
+  els.stagePlayLabel.textContent = playing ? "Pause" : "Play";
+  els.stagePlayBtn.setAttribute("aria-label", playing ? "Pause audio" : "Play audio");
 }
 
 function startPlaybackLoop() {
@@ -628,32 +673,175 @@ function renderBadges(items) {
   }
 }
 
-function renderSegments(segments) {
-  if (!segments || segments.length <= 1) {
-    els.segmentsWrap.classList.add("hidden");
-    els.segmentsList.innerHTML = "";
+function setTranscriptView(view) {
+  const next = view === "subtitles" && state.cues.length > 0 ? "subtitles" : "text";
+  state.activeView = next;
+
+  const isSubs = next === "subtitles";
+  els.tabTextBtn.classList.toggle("active", !isSubs);
+  els.tabTextBtn.setAttribute("aria-selected", String(!isSubs));
+  els.tabSubtitlesBtn.classList.toggle("active", isSubs);
+  els.tabSubtitlesBtn.setAttribute("aria-selected", String(isSubs));
+
+  els.transcriptOutput.classList.toggle("hidden", isSubs);
+  els.subtitlesView.classList.toggle("hidden", !isSubs);
+
+  if (isSubs) {
+    const dur = getAudioDurationSec();
+    const cur = els.audioPlayer.currentTime || 0;
+    syncSubtitlesAtTime(cur, dur > 0 ? cur / dur : 0, true);
+  }
+}
+
+function setSubtitles(cues) {
+  state.cues = Array.isArray(cues) ? cues : [];
+  state.cueEls = [];
+  state.activeCueIndex = -1;
+
+  const hasCues = state.cues.length > 0;
+  els.downloadSrtBtn.disabled = !hasCues;
+  els.downloadVttBtn.disabled = !hasCues;
+  els.viewTabs.classList.toggle("hidden", !hasCues);
+  els.subtitleCount.textContent = String(state.cues.length);
+
+  els.cueList.innerHTML = "";
+  if (!hasCues) {
+    setTranscriptView("text");
     return;
   }
-  els.segmentsWrap.classList.remove("hidden");
-  els.segmentsList.innerHTML = "";
-  for (const seg of segments) {
-    if (!seg.text) continue;
-    const row = document.createElement("div");
-    row.className = "segment-item";
-    row.title = `Jump to ${formatTime(seg.startSec)}`;
-    row.addEventListener("click", () => seekToSeconds(seg.startSec, true));
 
-    const time = document.createElement("span");
-    time.className = "segment-time mono";
-    time.textContent = `${formatTime(seg.startSec)}–${formatTime(seg.endSec)}`;
+  const frag = document.createDocumentFragment();
+  state.cues.forEach((cue, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cue-item";
+    btn.setAttribute("role", "listitem");
+    btn.title = `Jump to ${formatCueLabel(cue.startSec)}`;
 
-    const txt = document.createElement("span");
-    txt.dir = "auto";
-    txt.textContent = seg.text;
+    const timePill = document.createElement("span");
+    timePill.className = "cue-time-pill mono";
+    timePill.textContent = formatCueLabel(cue.startSec);
 
-    row.append(time, txt);
-    els.segmentsList.appendChild(row);
+    const textSpan = document.createElement("span");
+    textSpan.className = "cue-text";
+    textSpan.dir = "auto";
+    textSpan.textContent = cue.text;
+
+    btn.append(timePill, textSpan);
+    btn.addEventListener("click", () => {
+      if (state.currentAudio) {
+        seekToSeconds(cue.startSec, true);
+      } else {
+        highlightCue(idx, false);
+      }
+    });
+
+    state.cueEls.push(btn);
+    frag.appendChild(btn);
+  });
+  els.cueList.appendChild(frag);
+
+  // Initialize stage display with the first cue preview
+  const first = state.cues[0];
+  els.stageTime.textContent = `${formatCueLabel(first.startSec)} → ${formatCueLabel(first.endSec)}`;
+  els.stageCounter.textContent = `1 / ${state.cues.length}`;
+  els.stageCurrentCue.textContent = first.text;
+  els.stageCurrentCue.classList.remove("idle");
+  els.stageNextCue.textContent = state.cues[1]?.text || "";
+  els.stageProgressFill.style.width = "0%";
+}
+
+function highlightCue(idx, allowScroll = true) {
+  if (idx === state.activeCueIndex) return;
+  if (state.activeCueIndex >= 0 && state.cueEls[state.activeCueIndex]) {
+    state.cueEls[state.activeCueIndex].classList.remove("active");
   }
+  state.activeCueIndex = idx;
+
+  if (idx >= 0 && state.cues[idx]) {
+    const cue = state.cues[idx];
+    const el = state.cueEls[idx];
+    el?.classList.add("active");
+
+    els.stageTime.textContent = `${formatCueLabel(cue.startSec)} → ${formatCueLabel(cue.endSec)}`;
+    els.stageCounter.textContent = `${idx + 1} / ${state.cues.length}`;
+    els.stageCurrentCue.textContent = cue.text;
+    els.stageCurrentCue.classList.remove("idle");
+    els.stageNextCue.textContent = state.cues[idx + 1]?.text || "";
+
+    // Scroll only inside the cue list container (never hijack outer page scroll)
+    if (allowScroll && state.autoScrollCues && state.activeView === "subtitles" && el) {
+      const list = els.cueList;
+      const targetTop = el.offsetTop - list.clientHeight * 0.35;
+      list.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+    }
+  } else if (state.cues.length > 0) {
+    // Between cues or before first cue
+    const cur = els.audioPlayer.currentTime || 0;
+    const upcomingIdx = state.cues.findIndex((c) => c.startSec > cur);
+    const upcoming = upcomingIdx >= 0 ? state.cues[upcomingIdx] : null;
+    if (cur < 0.05 && state.cues[0]) {
+      const first = state.cues[0];
+      els.stageTime.textContent = `${formatCueLabel(first.startSec)} → ${formatCueLabel(first.endSec)}`;
+      els.stageCounter.textContent = `1 / ${state.cues.length}`;
+      els.stageCurrentCue.textContent = first.text;
+      els.stageCurrentCue.classList.remove("idle");
+      els.stageNextCue.textContent = state.cues[1]?.text || "";
+    } else {
+      els.stageTime.textContent = formatCueLabel(cur);
+      els.stageCounter.textContent = upcomingIdx >= 0 ? `Next ${upcomingIdx + 1} / ${state.cues.length}` : "End";
+      els.stageCurrentCue.textContent = "…";
+      els.stageCurrentCue.classList.add("idle");
+      els.stageNextCue.textContent = upcoming ? upcoming.text : "";
+    }
+  }
+}
+
+function syncSubtitlesAtTime(timeSec, progressRatio = 0, forceScroll = false) {
+  if (!state.cues.length) return;
+  els.stageProgressFill.style.width = `${(Math.max(0, Math.min(1, progressRatio)) * 100).toFixed(2)}%`;
+  const idx = findActiveCueIndex(state.cues, timeSec);
+  if (forceScroll && idx === state.activeCueIndex && idx >= 0 && state.cueEls[idx]) {
+    const el = state.cueEls[idx];
+    const list = els.cueList;
+    list.scrollTo({ top: Math.max(0, el.offsetTop - list.clientHeight * 0.35), behavior: "smooth" });
+    return;
+  }
+  highlightCue(idx, !els.audioPlayer.paused || forceScroll);
+}
+
+function stepSubtitleCue(delta) {
+  if (!state.cues.length) return;
+  let base = state.activeCueIndex;
+  if (base < 0) {
+    const cur = els.audioPlayer.currentTime || 0;
+    const nextIdx = state.cues.findIndex((c) => c.startSec >= cur);
+    base = nextIdx >= 0 ? (delta > 0 ? nextIdx - 1 : nextIdx) : state.cues.length - 1;
+  }
+  const target = Math.max(0, Math.min(state.cues.length - 1, base + delta));
+  const cue = state.cues[target];
+  if (state.currentAudio) {
+    seekToSeconds(cue.startSec, !els.audioPlayer.paused);
+    highlightCue(target, true);
+  } else {
+    highlightCue(target, true);
+  }
+}
+
+function downloadFile(content, filename, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function getExportBaseName() {
+  const raw = state.currentAudio?.name || "transcript";
+  const stripped = raw.replace(/\.[^.]+$/, "").replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "");
+  return stripped || `transcript-${new Date().toISOString().slice(0, 10)}`;
 }
 
 async function copyTextToClipboard(text, btn) {
@@ -835,7 +1023,7 @@ async function runTranscription(pcm, sourceName) {
   els.chunkProgressFill.style.width = "0%";
   setStatusPill("busy", "Transcribing…");
   renderBadges([]);
-  els.segmentsWrap.classList.add("hidden");
+  setSubtitles([]);
   await acquireWakeLock();
 
   const startedAt = performance.now();
@@ -942,9 +1130,10 @@ async function runTranscription(pcm, sourceName) {
     const elapsedMs = performance.now() - startedAt;
     const fullText = segments.map((s) => s.text).filter(Boolean).join(" ").trim();
     const realtimeFactor = elapsedMs > 0 ? durationSec / (elapsedMs / 1000) : 0;
+    const cues = buildSubtitleCues(segments, pcm);
 
     setTranscriptText(fullText || "(No speech detected)");
-    renderSegments(segments);
+    setSubtitles(cues);
 
     const badges = [];
     if (detectedLanguage) {
@@ -973,6 +1162,7 @@ async function runTranscription(pcm, sourceName) {
       clearDraft();
       saveHistoryItem({
         text: fullText,
+        cues,
         language: detectedLanguage,
         durationSec,
         source: sourceName,
@@ -1278,22 +1468,55 @@ function initControls() {
 
   els.downloadTxtBtn.addEventListener("click", () => {
     if (!state.currentTranscript) return;
-    const blob = new Blob([state.currentTranscript + "\n"], {
-      type: "text/plain;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `transcript-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadFile(
+      state.currentTranscript + "\n",
+      `${getExportBaseName()}.txt`,
+      "text/plain;charset=utf-8"
+    );
+  });
+
+  const handleDownloadSrt = () => {
+    if (!state.cues.length) return;
+    // Prefix UTF-8 BOM so Windows/Excel/video editors display Arabic SRT cleanly
+    downloadFile(
+      "\uFEFF" + formatSrt(state.cues),
+      `${getExportBaseName()}.srt`,
+      "application/x-subrip;charset=utf-8"
+    );
+  };
+
+  const handleDownloadVtt = () => {
+    if (!state.cues.length) return;
+    downloadFile(
+      formatVtt(state.cues),
+      `${getExportBaseName()}.vtt`,
+      "text/vtt;charset=utf-8"
+    );
+  };
+
+  els.downloadSrtBtn.addEventListener("click", handleDownloadSrt);
+  els.subDownloadSrtBtn.addEventListener("click", handleDownloadSrt);
+  els.downloadVttBtn.addEventListener("click", handleDownloadVtt);
+  els.subDownloadVttBtn.addEventListener("click", handleDownloadVtt);
+
+  els.tabTextBtn.addEventListener("click", () => setTranscriptView("text"));
+  els.tabSubtitlesBtn.addEventListener("click", () => setTranscriptView("subtitles"));
+
+  els.stagePlayBtn.addEventListener("click", () => els.playPauseBtn.click());
+  els.stagePrevBtn.addEventListener("click", () => stepSubtitleCue(-1));
+  els.stageNextBtn.addEventListener("click", () => stepSubtitleCue(1));
+
+  els.autoScrollBtn.addEventListener("click", () => {
+    state.autoScrollCues = !state.autoScrollCues;
+    els.autoScrollBtn.classList.toggle("active", state.autoScrollCues);
+    els.autoScrollBtn.setAttribute("aria-pressed", String(state.autoScrollCues));
   });
 
   els.clearTranscriptBtn.addEventListener("click", () => {
     clearDraft();
     setTranscriptText("");
+    setSubtitles([]);
     renderBadges([]);
-    els.segmentsWrap.classList.add("hidden");
   });
 
   els.clearHistoryBtn.addEventListener("click", () => {

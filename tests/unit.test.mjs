@@ -5,6 +5,13 @@ import { buildSlaneyMelFilterbank, extractLogMel } from "../js/features.js";
 import { CohereTokenizer } from "../js/tokenizer.js";
 import { encodeWav, resampleLinear, splitAudioIntoChunks } from "../js/audio.js";
 import { DECODER_START_ID, SAMPLE_RATE } from "../js/config.js";
+import {
+  buildSubtitleCues,
+  findActiveCueIndex,
+  formatSrt,
+  formatVtt,
+  splitTextIntoPhrases,
+} from "../js/subtitles.js";
 
 test("buildSlaneyMelFilterbank produces [128, 257] normalized non-negative triangles", () => {
   const fb = buildSlaneyMelFilterbank();
@@ -140,4 +147,50 @@ test("resampleLinear and encodeWav produce valid PCM WAV output", async () => {
   const wave = String.fromCharCode(...header.slice(8, 12));
   assert.equal(riff, "RIFF");
   assert.equal(wave, "WAVE");
+});
+
+test("subtitles split English & Arabic phrases, align to speech energy, and export valid SRT/VTT", () => {
+  const enPhrases = splitTextIntoPhrases(
+    "Congress began funding the Obscenity Initiative in fiscal 2005, and specified that the FBI must devote 10 agents to adult pornography."
+  );
+  assert.ok(enPhrases.length >= 2, "long English sentence should split into multiple cues");
+
+  const arPhrases = splitTextIntoPhrases(
+    "لا تجعل القماش يصبح ساخنا أو أكثر من اللازم، مما قد يؤدي إلى انكماشه أو احتراقه في أسوأ الحالات."
+  );
+  assert.ok(arPhrases.length >= 2, "long Arabic sentence should split at Arabic comma/phrase");
+
+  // 10s synthetic PCM with 1s leading silence, 8s speech, 1s trailing silence
+  const pcm = new Float32Array(10 * SAMPLE_RATE);
+  for (let i = SAMPLE_RATE; i < 9 * SAMPLE_RATE; i++) {
+    // quiet pause around 5.0s
+    const isPause = i >= 4.8 * SAMPLE_RATE && i <= 5.2 * SAMPLE_RATE;
+    pcm[i] = isPause ? 0 : 0.25 * Math.sin(i * 0.05);
+  }
+
+  const cues = buildSubtitleCues(
+    [
+      {
+        startSec: 0,
+        endSec: 10,
+        text: "First spoken sentence right here. Second spoken sentence after the pause.",
+      },
+    ],
+    pcm
+  );
+
+  assert.equal(cues.length, 2);
+  assert.ok(cues[0].startSec >= 0.7 && cues[0].startSec <= 1.2, `leading silence trimmed: ${cues[0].startSec}`);
+  assert.ok(cues[1].endSec >= 8.8 && cues[1].endSec <= 9.3, `trailing silence trimmed: ${cues[1].endSec}`);
+  assert.ok(cues[0].endSec <= cues[1].startSec + 1e-9, "cues must not overlap");
+
+  assert.equal(findActiveCueIndex(cues, cues[0].startSec + 0.1), 0);
+  assert.equal(findActiveCueIndex(cues, cues[1].startSec + 0.1), 1);
+  assert.equal(findActiveCueIndex(cues, 0.1), -1);
+
+  const srt = formatSrt(cues);
+  assert.match(srt, /^1\n00:00:\d\d,\d\d\d --> 00:00:\d\d,\d\d\d\nFirst spoken/);
+
+  const vtt = formatVtt(cues);
+  assert.match(vtt, /^WEBVTT\n\n1\n00:00:\d\d\.\d\d\d --> 00:00:\d\d\.\d\d\d\n/);
 });
