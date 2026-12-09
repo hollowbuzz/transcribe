@@ -129,6 +129,34 @@ export class EngineClient {
     });
   }
 
+  async transcribeChunk(chunkFloat32, { language = "", mode = "clean", onToken } = {}) {
+    await this.init();
+    if (this.mode === "worker") {
+      // Copy ONLY this single chunk (~1.3 MB) instead of the entire audio file
+      const copy = new Float32Array(chunkFloat32);
+      return this._callWorker(
+        "transcribeChunk",
+        { audioBuffer: copy.buffer, language, mode },
+        { token: onToken },
+        [copy.buffer]
+      );
+    }
+    return this.localEngine.transcribeChunk(chunkFloat32, {
+      language,
+      mode,
+      onToken,
+    });
+  }
+
+  async resetAbort() {
+    if (!this.readyPromise) return;
+    await this.init();
+    if (this.mode === "worker") {
+      return this._callWorker("resetAbort", {});
+    }
+    this.localEngine.resetAbort();
+  }
+
   async abort() {
     if (!this.readyPromise) return;
     await this.init();

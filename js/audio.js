@@ -6,16 +6,22 @@ import { CHUNK_SECONDS, OVERLAP_SECONDS, SAMPLE_RATE } from "./config.js";
 const ENERGY_WINDOW_SAMPLES = 1600; // 0.1 s at 16 kHz
 
 /**
- * Split long 16 kHz audio into <= 35 s chunks at the quietest 0.1 s window
- * within the final 5 s of each chunk (matching Cohere's chunking strategy).
+ * Split long 16 kHz audio into <= chunkSec chunks at the quietest 0.1 s window
+ * within the final overlapSec of each chunk (matching Cohere's chunking strategy).
  * @param {Float32Array} audio
+ * @param {number} [chunkSec]
+ * @param {number} [overlapSec]
  * @returns {Array<{ startSample: number, startSec: number, endSec: number, audio: Float32Array }>}
  */
-export function splitAudioIntoChunks(audio) {
-  const maxSamples = CHUNK_SECONDS * SAMPLE_RATE;
-  const searchSamples = OVERLAP_SECONDS * SAMPLE_RATE;
+export function splitAudioIntoChunks(
+  audio,
+  chunkSec = CHUNK_SECONDS,
+  overlapSec = OVERLAP_SECONDS
+) {
+  const maxSamples = chunkSec * SAMPLE_RATE;
+  const searchSamples = overlapSec * SAMPLE_RATE;
 
-  if (audio.length <= (CHUNK_SECONDS - OVERLAP_SECONDS) * SAMPLE_RATE) {
+  if (audio.length <= (chunkSec - overlapSec) * SAMPLE_RATE) {
     return [
       {
         startSample: 0,
@@ -170,12 +176,23 @@ export async function decodeAudioFile(arrayBuffer) {
     throw new Error("Web Audio API is not supported in this browser.");
   }
 
-  const ctx = new AudioCtx();
+  // Request 16 kHz directly so the browser resamples during decode instead of holding
+  // a huge 48 kHz stereo buffer + a second OfflineAudioContext buffer in mobile RAM.
+  let ctx;
+  try {
+    ctx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+  } catch {
+    ctx = new AudioCtx();
+  }
+
   try {
     // Slice buffer because decodeAudioData detaches it in Safari/Chrome
     const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
     const mono = mixToMono(decoded);
-    const pcm16k = await resampleMono(mono, decoded.sampleRate, SAMPLE_RATE);
+    const pcm16k =
+      decoded.sampleRate === SAMPLE_RATE
+        ? mono
+        : await resampleMono(mono, decoded.sampleRate, SAMPLE_RATE);
     return {
       pcm: pcm16k,
       durationSec: pcm16k.length / SAMPLE_RATE,

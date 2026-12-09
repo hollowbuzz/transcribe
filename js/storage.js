@@ -1,6 +1,7 @@
 // On-device model storage using OPFS (Origin Private File System) with Cache API fallback.
-// Streams large weight files directly to disk in chunks to avoid holding multiple 200+ MB
-// buffers in JS RAM on iPhone / iOS Safari.
+// Streams large weight files directly to disk via FileSystemSyncAccessHandle (using a tiny
+// helper worker when running on the main thread, such as iOS Safari WebGPU) so downloading
+// 200+ MB files never spikes JS RAM on iPhone.
 
 const OPFS_DIR_NAME = "cohere-transcribe-nano-v1";
 const CACHE_API_NAME = "cohere-transcribe-nano-v1";
@@ -21,6 +22,47 @@ function sanitizeKey(key) {
   return key.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
+function isDedicatedWorker() {
+  return (
+    typeof WorkerGlobalScope !== "undefined" &&
+    typeof self !== "undefined" &&
+    self instanceof WorkerGlobalScope
+  );
+}
+
+/**
+ * Verify an OPFS file is complete (either matches its .ok marker or expectedSize).
+ */
+async function getVerifiedOpfsFile(dir, safe, expectedSize = null) {
+  try {
+    const fh = await dir.getFileHandle(safe);
+    const file = await fh.getFile();
+    if (file.size <= 0) return null;
+
+    // Check .ok integrity marker if present
+    try {
+      const okFh = await dir.getFileHandle(`${safe}.ok`);
+      const okSize = Number((await (await okFh.getFile()).text()).trim());
+      if (okSize > 0 && file.size !== okSize) {
+        return null;
+      }
+    } catch {
+      // Backwards compatibility with files written before .ok marker existed:
+      // require exact expectedSize match if provided.
+      if (expectedSize != null && file.size !== expectedSize) {
+        return null;
+      }
+    }
+
+    if (expectedSize != null && file.size !== expectedSize) {
+      return null;
+    }
+    return file;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Check if a file key is already stored locally (without loading it into RAM).
  */
@@ -28,14 +70,8 @@ export async function hasCachedFile(key, expectedSize = null) {
   const safe = sanitizeKey(key);
   const dir = await getOpfsDir();
   if (dir) {
-    try {
-      const fh = await dir.getFileHandle(safe);
-      const file = await fh.getFile();
-      if (expectedSize != null && file.size !== expectedSize) return false;
-      return file.size > 0;
-    } catch {
-      // Fall through to Cache API check
-    }
+    const file = await getVerifiedOpfsFile(dir, safe, expectedSize);
+    if (file) return true;
   }
 
   if (typeof caches !== "undefined") {
@@ -62,17 +98,10 @@ async function readCachedFile(key, expectedSize = null) {
   const safe = sanitizeKey(key);
   const dir = await getOpfsDir();
   if (dir) {
-    try {
-      const fh = await dir.getFileHandle(safe);
-      const file = await fh.getFile();
-      if (expectedSize != null && file.size !== expectedSize) {
-        await dir.removeEntry(safe).catch(() => {});
-        return null;
-      }
+    const file = await getVerifiedOpfsFile(dir, safe, expectedSize);
+    if (file) {
       const buf = new Uint8Array(await file.arrayBuffer());
       return { data: buf, source: "opfs" };
-    } catch {
-      // Not in OPFS
     }
   }
 
@@ -97,142 +126,134 @@ async function readCachedFile(key, expectedSize = null) {
 }
 
 /**
- * Stream a Response body straight into OPFS using either createSyncAccessHandle (fast, works in
- * Safari Web Workers) or createWritable (Chrome/Edge/modern Safari). Returns true on success.
+ * Stream a download directly into OPFS using the dedicated OPFS helper worker (when on main thread).
  */
-async function streamResponseToOpfs(dir, safe, response, expectedSize, onProgress) {
-  const tempName = `${safe}.part`;
-  let fh;
-  try {
-    fh = await dir.getFileHandle(tempName, { create: true });
-  } catch {
-    return false;
+function streamToOpfsViaHelperWorker(url, safeName, expectedSize, onProgress) {
+  if (typeof Worker === "undefined" || isDedicatedWorker()) {
+    return Promise.resolve(false);
   }
+  return new Promise((resolve) => {
+    let worker;
+    try {
+      worker = new Worker(new URL("./opfs-worker.js", import.meta.url), {
+        type: "module",
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
 
+    const id = 1;
+    const cleanup = (ok) => {
+      try { worker.terminate(); } catch {}
+      resolve(ok);
+    };
+
+    worker.onmessage = (ev) => {
+      const msg = ev.data;
+      if (msg.event === "progress") {
+        onProgress?.(msg.loaded, msg.total);
+        return;
+      }
+      cleanup(Boolean(msg.ok));
+    };
+
+    worker.onerror = () => cleanup(false);
+    worker.postMessage({ id, url, safeName, expectedSize });
+  });
+}
+
+/**
+ * Stream a Response body straight into OPFS directly (when inside a Worker, or via createWritable).
+ */
+async function streamResponseToOpfsDirect(dir, safe, response, expectedSize, onProgress) {
   const total = expectedSize || Number(response.headers.get("content-length") || 0);
   const reader = response.body?.getReader?.();
   if (!reader) return false;
 
-  // Path 1: Worker synchronous access handle (best on iOS Safari Workers)
+  let fh;
+  try {
+    fh = await dir.getFileHandle(safe, { create: true });
+    await dir.removeEntry(`${safe}.ok`).catch(() => {});
+  } catch {
+    return false;
+  }
+
+  // Path 1: Worker synchronous access handle (works in Safari Web Workers with <1 MB RAM)
   if (typeof fh.createSyncAccessHandle === "function") {
     let handle = null;
+    let okHandle = null;
     try {
       handle = await fh.createSyncAccessHandle();
       handle.truncate(0);
       let loaded = 0;
+      let lastReport = 0;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         handle.write(value, { at: loaded });
         loaded += value.byteLength;
-        onProgress?.(loaded, total || loaded);
+        const now = performance.now();
+        if (now - lastReport > 100 || loaded >= total) {
+          lastReport = now;
+          onProgress?.(loaded, total || loaded);
+        }
       }
       handle.flush();
       handle.close();
       handle = null;
 
-      // Move/rename temp file to final name
-      if (typeof fh.move === "function") {
-        await fh.move(safe);
-      } else {
-        // Fallback: copy via final handle if .move() is absent
-        const finalFh = await dir.getFileHandle(safe, { create: true });
-        const finalHandle = await finalFh.createSyncAccessHandle();
-        const file = await fh.getFile();
-        const data = new Uint8Array(await file.arrayBuffer());
-        finalHandle.truncate(0);
-        finalHandle.write(data, { at: 0 });
-        finalHandle.flush();
-        finalHandle.close();
-        await dir.removeEntry(tempName).catch(() => {});
-      }
+      const okFh = await dir.getFileHandle(`${safe}.ok`, { create: true });
+      okHandle = await okFh.createSyncAccessHandle();
+      const marker = new TextEncoder().encode(String(loaded));
+      okHandle.truncate(0);
+      okHandle.write(marker, { at: 0 });
+      okHandle.flush();
+      okHandle.close();
+      okHandle = null;
       return true;
     } catch {
-      try {
-        handle?.close();
-      } catch {}
-      await dir.removeEntry(tempName).catch(() => {});
+      try { handle?.close(); } catch {}
+      try { okHandle?.close(); } catch {}
+      await dir.removeEntry(safe).catch(() => {});
       return false;
     }
   }
 
-  // Path 2: createWritable (Chrome/Edge/Safari 17.4+ main thread & workers)
+  // Path 2: createWritable (Chrome/Edge/Safari 18+)
   if (typeof fh.createWritable === "function") {
     let writable = null;
     try {
       writable = await fh.createWritable();
       let loaded = 0;
+      let lastReport = 0;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         await writable.write(value);
         loaded += value.byteLength;
-        onProgress?.(loaded, total || loaded);
+        const now = performance.now();
+        if (now - lastReport > 100 || loaded >= total) {
+          lastReport = now;
+          onProgress?.(loaded, total || loaded);
+        }
       }
       await writable.close();
       writable = null;
 
-      if (typeof fh.move === "function") {
-        await fh.move(safe);
-      } else {
-        const finalFh = await dir.getFileHandle(safe, { create: true });
-        const finalW = await finalFh.createWritable();
-        await finalW.write(await fh.getFile());
-        await finalW.close();
-        await dir.removeEntry(tempName).catch(() => {});
-      }
+      const okFh = await dir.getFileHandle(`${safe}.ok`, { create: true });
+      const okW = await okFh.createWritable();
+      await okW.write(String(loaded));
+      await okW.close();
       return true;
     } catch {
-      try {
-        await writable?.abort();
-      } catch {}
-      await dir.removeEntry(tempName).catch(() => {});
+      try { await writable?.abort(); } catch {}
+      await dir.removeEntry(safe).catch(() => {});
       return false;
     }
   }
 
-  await dir.removeEntry(tempName).catch(() => {});
   return false;
-}
-
-/**
- * Download a file with streaming progress, save to OPFS or Cache API, and return its bytes.
- * If already cached, returns immediately from device storage.
- */
-export async function fetchWithCache(url, key, { expectedSize = null, onProgress } = {}) {
-  const cached = await readCachedFile(key, expectedSize);
-  if (cached) {
-    const size = cached.data.byteLength;
-    onProgress?.(size, expectedSize || size);
-    return cached;
-  }
-
-  const response = await fetch(url, { mode: "cors", credentials: "omit" });
-  if (!response.ok) {
-    throw new Error(`Download failed (${response.status}) for ${url}`);
-  }
-
-  const total = expectedSize || Number(response.headers.get("content-length") || 0);
-  const safe = sanitizeKey(key);
-  const dir = await getOpfsDir();
-
-  // Try streaming straight to OPFS so downloading doesn't spike JS RAM
-  if (dir && response.body) {
-    // Clone only if we don't know whether OPFS write will succeed? No — cloning a 213MB stream
-    // buffers it in RAM! Instead test OPFS capability directly on the live stream; if it fails,
-    // re-fetch once into memory.
-    const streamed = await streamResponseToOpfs(dir, safe, response, total, onProgress);
-    if (streamed) {
-      const fromOpfs = await readCachedFile(key, expectedSize);
-      if (fromOpfs) {
-        return { data: fromOpfs.data, source: "network" };
-      }
-    }
-    // OPFS streaming failed — retry fetch into memory + Cache API
-    return fetchIntoMemoryAndCache(url, safe, expectedSize, onProgress);
-  }
-
-  return consumeResponseIntoMemoryAndCache(response, safe, total, onProgress);
 }
 
 async function fetchIntoMemoryAndCache(url, safe, expectedSize, onProgress) {
@@ -241,10 +262,6 @@ async function fetchIntoMemoryAndCache(url, safe, expectedSize, onProgress) {
     throw new Error(`Download failed (${response.status}) for ${url}`);
   }
   const total = expectedSize || Number(response.headers.get("content-length") || 0);
-  return consumeResponseIntoMemoryAndCache(response, safe, total, onProgress);
-}
-
-async function consumeResponseIntoMemoryAndCache(response, safe, total, onProgress) {
   let bytes;
   if (response.body?.getReader) {
     const reader = response.body.getReader();
@@ -268,7 +285,6 @@ async function consumeResponseIntoMemoryAndCache(response, safe, total, onProgre
     onProgress?.(bytes.byteLength, total || bytes.byteLength);
   }
 
-  // Save in Cache API as fallback
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(CACHE_API_NAME);
@@ -290,7 +306,7 @@ async function consumeResponseIntoMemoryAndCache(response, safe, total, onProgre
 }
 
 /**
- * Download and store a file on disk without returning its bytes (keeps RAM minimal during download phase).
+ * Download and store a file on disk without returning its bytes (keeps JS RAM minimal on iPhone).
  */
 export async function ensureCachedOnDisk(url, key, { expectedSize = null, onProgress } = {}) {
   if (await hasCachedFile(key, expectedSize)) {
@@ -298,25 +314,50 @@ export async function ensureCachedOnDisk(url, key, { expectedSize = null, onProg
     return "cache";
   }
 
-  const response = await fetch(url, { mode: "cors", credentials: "omit" });
-  if (!response.ok) {
-    throw new Error(`Download failed (${response.status}) for ${url}`);
-  }
-
-  const total = expectedSize || Number(response.headers.get("content-length") || 0);
   const safe = sanitizeKey(key);
   const dir = await getOpfsDir();
 
-  if (dir && response.body) {
-    const ok = await streamResponseToOpfs(dir, safe, response, total, onProgress);
+  // On the main thread (e.g. iOS Safari WebGPU), delegate streaming write to opfs-worker.js
+  // so createSyncAccessHandle writes chunks directly to disk with < 1 MB JS RAM!
+  if (dir && !isDedicatedWorker()) {
+    const ok = await streamToOpfsViaHelperWorker(url, safe, expectedSize, onProgress);
     if (ok) return "network";
-    // Fallback if OPFS write failed
-    await fetchIntoMemoryAndCache(url, safe, total, onProgress);
-    return "network";
   }
 
-  await consumeResponseIntoMemoryAndCache(response, safe, total, onProgress);
+  // Inside a Worker (or if helper worker unavailable), stream directly to OPFS
+  if (dir) {
+    const response = await fetch(url, { mode: "cors", credentials: "omit" });
+    if (!response.ok) {
+      throw new Error(`Download failed (${response.status}) for ${url}`);
+    }
+    const ok = await streamResponseToOpfsDirect(dir, safe, response, expectedSize, onProgress);
+    if (ok) return "network";
+  }
+
+  // Final fallback: memory + Cache API
+  await fetchIntoMemoryAndCache(url, safe, expectedSize, onProgress);
   return "network";
+}
+
+/**
+ * Read a file from OPFS / Cache API, downloading first if absent.
+ */
+export async function fetchWithCache(url, key, { expectedSize = null, onProgress } = {}) {
+  const cached = await readCachedFile(key, expectedSize);
+  if (cached) {
+    const size = cached.data.byteLength;
+    onProgress?.(size, expectedSize || size);
+    return cached;
+  }
+
+  await ensureCachedOnDisk(url, key, { expectedSize, onProgress });
+  const afterDownload = await readCachedFile(key, expectedSize);
+  if (afterDownload) {
+    return { data: afterDownload.data, source: "network" };
+  }
+
+  // Private browsing / zero storage quota fallback
+  return fetchIntoMemoryAndCache(url, sanitizeKey(key), expectedSize, onProgress);
 }
 
 /**
@@ -331,16 +372,14 @@ export async function getCacheStats() {
   if (dir) {
     try {
       for await (const [name, handle] of dir.entries()) {
-        if (handle.kind === "file" && !name.endsWith(".part")) {
+        if (handle.kind === "file" && !name.endsWith(".part") && !name.endsWith(".ok")) {
           const f = await handle.getFile();
           bytes += f.size;
           files += 1;
           seen.add(name);
         }
       }
-    } catch {
-      // Ignore iteration error
-    }
+    } catch {}
   }
 
   if (typeof caches !== "undefined") {
@@ -357,9 +396,7 @@ export async function getCacheStats() {
           files += 1;
         }
       }
-    } catch {
-      // Ignore
-    }
+    } catch {}
   }
 
   return { bytes, files };
@@ -369,7 +406,12 @@ export async function getCacheStats() {
  * Remove stale cached files that are no longer in the active set.
  */
 export async function pruneCache(validKeys) {
-  const validSafe = new Set([...validKeys].map(sanitizeKey));
+  const validSafe = new Set();
+  for (const k of validKeys) {
+    const s = sanitizeKey(k);
+    validSafe.add(s);
+    validSafe.add(`${s}.ok`);
+  }
 
   const dir = await getOpfsDir();
   if (dir) {

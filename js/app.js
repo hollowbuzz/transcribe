@@ -1,16 +1,34 @@
 import {
+  CHUNK_SECONDS,
   LANGUAGES,
   LANGUAGE_NAMES,
+  OVERLAP_SECONDS,
   SAMPLE_AUDIO_URL,
   SAMPLE_RATE,
 } from "./config.js";
 import { EngineClient } from "./engine-client.js";
-import { MicRecorder, decodeAudioFile, encodeWav } from "./audio.js";
+import {
+  MicRecorder,
+  computeRms,
+  decodeAudioFile,
+  encodeWav,
+  splitAudioIntoChunks,
+} from "./audio.js";
 import { clearModelCache, getCacheStats } from "./storage.js";
 
 const HISTORY_KEY = "cohere_nano_transcript_history_v1";
+const DRAFT_KEY = "cohere_nano_transcript_draft_v1";
 const PREFS_KEY = "cohere_nano_prefs_v1";
 const PLAYBACK_SPEEDS = [1, 1.25, 1.5, 2];
+
+function isMobileDevice() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return (
+    /iPhone|iPad|iPod|Android/i.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -99,6 +117,7 @@ const state = {
   modelLoading: false,
   loadPromise: null,
   transcribing: false,
+  abortRequested: false,
   recording: false,
   mode: "clean",
   language: "",
@@ -213,6 +232,46 @@ function savePrefs() {
       })
     );
   } catch {}
+}
+
+function saveDraft(draft) {
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+  } catch {}
+}
+
+function loadDraft() {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearDraft() {
+  try {
+    localStorage.removeItem(DRAFT_KEY);
+  } catch {}
+}
+
+function restoreDraftIfPresent() {
+  const draft = loadDraft();
+  if (!draft?.text?.trim()) return;
+  setTranscriptText(draft.text);
+  renderSegments(draft.segments || []);
+  const badges = [];
+  if (draft.language) {
+    badges.push({ text: LANGUAGE_NAMES[draft.language] || draft.language, cls: "accent" });
+  }
+  if (draft.chunksDone && draft.totalChunks) {
+    badges.push({ text: `Restored (${draft.chunksDone}/${draft.totalChunks} parts)` });
+  } else {
+    badges.push({ text: "Restored draft" });
+  }
+  const wc = countWords(draft.text);
+  if (wc > 0) badges.push({ text: `${wc.toLocaleString()} words` });
+  renderBadges(badges);
 }
 
 function getHistory() {
@@ -763,11 +822,14 @@ async function runTranscription(pcm, sourceName) {
   }
 
   state.transcribing = true;
+  state.abortRequested = false;
+  await engine.resetAbort();
+
   els.cancelBtn.classList.remove("hidden");
   els.retranscribeBtn.disabled = true;
   els.sampleBtn.disabled = true;
   els.transcribeStatus.classList.remove("hidden");
-  els.transcribeStatusText.textContent = "Extracting audio features…";
+  els.transcribeStatusText.textContent = "Preparing audio…";
   els.transcribeEta.textContent = "";
   els.chunkProgressBar.classList.add("hidden");
   els.chunkProgressFill.style.width = "0%";
@@ -777,67 +839,142 @@ async function runTranscription(pcm, sourceName) {
   await acquireWakeLock();
 
   const startedAt = performance.now();
+  const mobile = isMobileDevice();
+  // Shorter chunks on iPhone/mobile cut peak WebGPU encoder activation RAM by ~60 MB
+  const chunkSec = mobile ? 20 : CHUNK_SECONDS;
+  const overlapSec = mobile ? 4 : OVERLAP_SECONDS;
+  const durationSec = pcm.length / SAMPLE_RATE;
+  const chunks = splitAudioIntoChunks(pcm, chunkSec, overlapSec);
+  const segments = [];
+  let detectedLanguage = state.language || null;
+  let lastDraftSave = 0;
 
   try {
-    const result = await engine.transcribe(pcm, {
-      language: state.language,
-      mode: state.mode,
-      onProgress: ({ chunkIndex, totalChunks }) => {
-        if (totalChunks > 1) {
-          const pct = Math.round((chunkIndex / totalChunks) * 100);
-          els.chunkProgressBar.classList.remove("hidden");
-          els.chunkProgressFill.style.width = `${Math.max(3, pct)}%`;
-          els.transcribeStatusText.textContent = `Transcribing part ${chunkIndex + 1} of ${totalChunks}…`;
-          if (chunkIndex > 0) {
-            const elapsedSec = (performance.now() - startedAt) / 1000;
-            const secPerChunk = elapsedSec / chunkIndex;
-            const remainingSec = secPerChunk * (totalChunks - chunkIndex);
-            els.transcribeEta.textContent = formatEta(remainingSec);
-          }
-        } else {
-          els.transcribeStatusText.textContent = "Decoding speech on-device…";
-          els.transcribeEta.textContent = "";
-        }
-      },
-      onPartial: ({ text, language }) => {
-        if (text) setTranscriptText(text);
-        if (language) {
-          renderBadges([{ text: LANGUAGE_NAMES[language] || language, cls: "accent" }]);
-        }
-      },
-    });
+    for (let i = 0; i < chunks.length; i++) {
+      if (state.abortRequested) break;
+      const chunk = chunks[i];
 
-    setTranscriptText(result.text || "(No speech detected)");
-    renderSegments(result.segments);
+      if (chunks.length > 1) {
+        const pct = Math.round((i / chunks.length) * 100);
+        els.chunkProgressBar.classList.remove("hidden");
+        els.chunkProgressFill.style.width = `${Math.max(3, pct)}%`;
+        els.transcribeStatusText.textContent = `Transcribing part ${i + 1} of ${chunks.length}…`;
+        if (i > 0) {
+          const elapsedSec = (performance.now() - startedAt) / 1000;
+          const remainingSec = (elapsedSec / i) * (chunks.length - i);
+          els.transcribeEta.textContent = formatEta(remainingSec);
+        }
+      } else {
+        els.transcribeStatusText.textContent = "Decoding speech on-device…";
+        els.transcribeEta.textContent = "";
+      }
+
+      // Skip near-silent chunks on multi-chunk files
+      if (chunks.length > 1 && computeRms(chunk.audio) < 0.0005) {
+        continue;
+      }
+
+      const chunkResult = await engine.transcribeChunk(chunk.audio, {
+        language: detectedLanguage || state.language,
+        mode: state.mode,
+        onToken: ({ text, language: chunkLang }) => {
+          if (!detectedLanguage && chunkLang) {
+            detectedLanguage = chunkLang;
+          }
+          const prefix = segments.map((s) => s.text).filter(Boolean).join(" ");
+          const combined = (prefix ? `${prefix} ${text}` : text).trim();
+          if (combined) {
+            setTranscriptText(combined);
+            const now = performance.now();
+            if (now - lastDraftSave > 2000) {
+              lastDraftSave = now;
+              saveDraft({
+                text: combined,
+                segments,
+                language: detectedLanguage,
+                chunksDone: i,
+                totalChunks: chunks.length,
+                source: sourceName,
+                updatedAt: Date.now(),
+              });
+            }
+          }
+          if (detectedLanguage) {
+            renderBadges([
+              { text: LANGUAGE_NAMES[detectedLanguage] || detectedLanguage, cls: "accent" },
+            ]);
+          }
+        },
+      });
+
+      if (!detectedLanguage && chunkResult.language) {
+        detectedLanguage = chunkResult.language;
+      }
+
+      segments.push({
+        startSec: chunk.startSec,
+        endSec: chunk.endSec,
+        text: chunkResult.text,
+        timing: chunkResult.timing,
+        tokens: chunkResult.tokens,
+      });
+
+      const fullSoFar = segments.map((s) => s.text).filter(Boolean).join(" ").trim();
+      if (fullSoFar) {
+        setTranscriptText(fullSoFar);
+        saveDraft({
+          text: fullSoFar,
+          segments,
+          language: detectedLanguage,
+          chunksDone: i + 1,
+          totalChunks: chunks.length,
+          source: sourceName,
+          updatedAt: Date.now(),
+        });
+      }
+
+      // Yield briefly between chunks on mobile so Safari's UI, Metal GPU, and GC stay healthy
+      if (mobile && i + 1 < chunks.length) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+
+    const elapsedMs = performance.now() - startedAt;
+    const fullText = segments.map((s) => s.text).filter(Boolean).join(" ").trim();
+    const realtimeFactor = elapsedMs > 0 ? durationSec / (elapsedMs / 1000) : 0;
+
+    setTranscriptText(fullText || "(No speech detected)");
+    renderSegments(segments);
 
     const badges = [];
-    if (result.language) {
+    if (detectedLanguage) {
       badges.push({
-        text: LANGUAGE_NAMES[result.language] || result.language,
+        text: LANGUAGE_NAMES[detectedLanguage] || detectedLanguage,
         cls: "accent",
       });
     }
     badges.push({ text: state.mode === "clean" ? "Clean" : "Verbatim" });
-    const wc = countWords(result.text);
+    const wc = countWords(fullText);
     if (wc > 0) {
       badges.push({ text: `${wc.toLocaleString()} ${wc === 1 ? "word" : "words"}` });
     }
-    if (result.realtimeFactor > 0) {
+    if (realtimeFactor > 0) {
       badges.push({
-        text: `${result.realtimeFactor.toFixed(1)}× realtime · ${(result.elapsedMs / 1000).toFixed(2)}s`,
+        text: `${realtimeFactor.toFixed(1)}× realtime · ${(elapsedMs / 1000).toFixed(2)}s`,
         cls: "ok",
       });
     }
-    if (result.aborted) {
+    if (state.abortRequested) {
       badges.push({ text: "Stopped early" });
     }
     renderBadges(badges);
 
-    if (result.text && !result.aborted) {
+    if (fullText && !state.abortRequested) {
+      clearDraft();
       saveHistoryItem({
-        text: result.text,
-        language: result.language,
-        durationSec: result.durationSec,
+        text: fullText,
+        language: detectedLanguage,
+        durationSec,
         source: sourceName,
         createdAt: Date.now(),
       });
@@ -946,10 +1083,13 @@ async function handleAudioFile(file) {
   try {
     const arrayBuffer = await file.arrayBuffer();
     const decoded = await decodeAudioFile(arrayBuffer);
+    // Pass the original compressed File to the audio player directly (avoids allocating
+    // a 50+ MB uncompressed WAV copy in iPhone RAM).
     setCurrentAudio({
       pcm: decoded.pcm,
       name: file.name,
       durationSec: decoded.durationSec,
+      blob: file,
     });
     els.captureHint.textContent = "Tap record, pick a Voice Memo or audio file, or drop audio here.";
     await runTranscription(decoded.pcm, file.name);
@@ -1127,6 +1267,7 @@ function initControls() {
   });
 
   els.cancelBtn.addEventListener("click", () => {
+    state.abortRequested = true;
     engine.abort().catch(() => {});
     els.transcribeStatusText.textContent = "Stopping…";
   });
@@ -1149,6 +1290,7 @@ function initControls() {
   });
 
   els.clearTranscriptBtn.addEventListener("click", () => {
+    clearDraft();
     setTranscriptText("");
     renderBadges([]);
     els.segmentsWrap.classList.add("hidden");
@@ -1170,6 +1312,7 @@ function initControls() {
 
   drawWaveform(state.waveBars, { recording: false, progress: 0 });
   renderHistory();
+  restoreDraftIfPresent();
 }
 
 async function boot() {

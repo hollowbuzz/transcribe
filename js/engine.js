@@ -70,6 +70,10 @@ function fileCacheKey(filename, manifestEntry) {
   return `${filename}.${hash}`;
 }
 
+function yieldForGc(ms = 60) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class CohereTranscribeEngine {
   constructor() {
     this.ort = null;
@@ -82,6 +86,16 @@ export class CohereTranscribeEngine {
     this.loaded = false;
     this.busy = false;
     this.abortRequested = false;
+  }
+
+  async flushGpu() {
+    if (this.device !== "webgpu" || !this.ort?.env?.webgpu?.device) return;
+    try {
+      const gpuDevice = await this.ort.env.webgpu.device;
+      await gpuDevice?.queue?.onSubmittedWorkDone?.();
+    } catch {
+      // Ignore if WebGPU device unavailable
+    }
   }
 
   /**
@@ -357,6 +371,12 @@ export class CohereTranscribeEngine {
       }
     }
 
+    // Wait for encoder GPU weight upload to settle and let Safari GC reclaim the ~213 MB
+    // JS ArrayBuffer before allocating the decoder's ~55 MB ArrayBuffer.
+    this.device = device;
+    await this.flushGpu();
+    await yieldForGc(140);
+
     // 3. Initialize decoder
     onProgress?.({
       stage: "init",
@@ -375,9 +395,10 @@ export class CohereTranscribeEngine {
       makeSessionOpts(device, kvOutputs)
     );
 
-    this.device = device;
     this.encoderName = encoderName;
     this.loaded = true;
+    await this.flushGpu();
+    await yieldForGc(80);
 
     onProgress?.({
       stage: "ready",
@@ -437,6 +458,8 @@ export class CohereTranscribeEngine {
 
     const crossK = encOutputs.cross_k;
     const crossV = encOutputs.cross_v;
+    // Drain the WebGPU command queue after the encoder pass so Metal frees transient buffers
+    await this.flushGpu();
     const encMs = performance.now() - tEnc0;
 
     // 3. Autoregressive greedy decoding with KV cache
@@ -565,6 +588,12 @@ export class CohereTranscribeEngine {
         generated.push(bestId);
         currentIds = [bestId];
 
+        // Periodically flush WebGPU command queue & yield so iOS Safari Metal never piles up
+        // uncommitted command buffers or triggers main-thread watchdog reloads.
+        if (this.device === "webgpu" && generated.length % 16 === 0) {
+          await this.flushGpu();
+        }
+
         if (onToken) {
           const { language: detected, tokens: textTokens } = language
             ? { language, tokens: generated }
@@ -582,6 +611,7 @@ export class CohereTranscribeEngine {
       }
       crossK.dispose?.();
       crossV.dispose?.();
+      await this.flushGpu();
     }
 
     const decMs = performance.now() - tDec0;
@@ -607,11 +637,18 @@ export class CohereTranscribeEngine {
   }
 
   /**
-   * Transcribe audio of any length (automatically splits at quiet points every <= 35 s).
+   * Reset abort flag (used when orchestrating chunk-by-chunk externally).
+   */
+  resetAbort() {
+    this.abortRequested = false;
+  }
+
+  /**
+   * Transcribe audio of any length (automatically splits at quiet points).
    */
   async transcribe(
     audio,
-    { language = "", mode = "clean", onProgress, onPartial } = {}
+    { language = "", mode = "clean", chunkSec, overlapSec, onProgress, onPartial } = {}
   ) {
     if (!this.loaded) {
       throw new Error("Model must be loaded before transcribing.");
@@ -625,7 +662,7 @@ export class CohereTranscribeEngine {
 
     try {
       const durationSec = audio.length / SAMPLE_RATE;
-      const chunks = splitAudioIntoChunks(audio);
+      const chunks = splitAudioIntoChunks(audio, chunkSec, overlapSec);
       const segments = [];
       let detectedLanguage = language || null;
       const tAll = performance.now();

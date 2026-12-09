@@ -48,6 +48,25 @@ self.onmessage = async (event) => {
         break;
       }
 
+      case "transcribeChunk": {
+        const audio = new Float32Array(payload.audioBuffer);
+        const result = await engine.transcribeChunk(audio, {
+          language: payload.language || "",
+          mode: payload.mode || "clean",
+          onToken: (info) => {
+            self.postMessage({ id, event: "token", data: info });
+          },
+        });
+        self.postMessage({ id, ok: true, result });
+        break;
+      }
+
+      case "resetAbort": {
+        engine.resetAbort();
+        self.postMessage({ id, ok: true, result: true });
+        break;
+      }
+
       case "abort": {
         engine.abort();
         self.postMessage({ id, ok: true, result: true });
