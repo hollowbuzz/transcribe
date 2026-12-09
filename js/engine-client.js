@@ -169,9 +169,20 @@ export class EngineClient {
   async dispose() {
     if (!this.readyPromise) return;
     await this.init();
-    if (this.mode === "worker") {
-      return this._callWorker("dispose", {});
+    if (this.mode === "worker" && this.worker) {
+      try {
+        await this._callWorker("dispose", {});
+      } catch {}
+      // Terminating the worker also releases ONNX Runtime's WASM linear memory heap (~85+ MB),
+      // which WebAssembly otherwise never shrinks on iOS Safari.
+      this.worker.terminate();
+      this.worker = null;
+      this.pending.clear();
+      this.readyPromise = null;
+      return;
     }
-    await this.localEngine.dispose();
+    if (this.localEngine) {
+      await this.localEngine.dispose();
+    }
   }
 }

@@ -161,10 +161,14 @@ const state = {
   recorder: null,
   timerInterval: null,
   waveBars: new Array(72).fill(0.05),
+  waveCanvasSize: { width: 0, height: 0 },
+  lastDrawnWaveKey: "",
   playbackProgress: 0, // 0..1
   playbackRaf: null,
+  lastPlaybackUiTick: 0,
   speedIndex: 0,
   isScrubbing: false,
+  modelCached: false,
   wakeLock: null,
 };
 
@@ -386,19 +390,37 @@ function renderHistory() {
 
 // --- Waveform Drawing ---
 
-function drawWaveform(bars, { recording = false, progress = 0 } = {}) {
+function measureWaveformCanvas() {
   const canvas = els.waveformCanvas;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // Use dpr=1 on mobile to cut Retina Canvas 2D GPU backing store memory by 4x-9x on iPhone
+  const dpr = isMobileDevice() ? 1 : Math.min(window.devicePixelRatio || 1, 2);
   const rect = canvas.getBoundingClientRect();
   const width = Math.max(200, Math.round(rect.width * dpr));
   const height = Math.max(60, Math.round(rect.height * dpr));
-
+  state.waveCanvasSize = { width, height, dpr };
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
+    state.lastDrawnWaveKey = "";
   }
+}
+
+function drawWaveform(bars, { recording = false, progress = 0, force = false } = {}) {
+  const canvas = els.waveformCanvas;
+  if (!state.waveCanvasSize.width) {
+    measureWaveformCanvas();
+  }
+  const { width, height, dpr = 1 } = state.waveCanvasSize;
+  const count = bars.length;
+  const playedBars = recording ? count : Math.floor(progress * count);
+  const drawKey = recording ? `rec:${Date.now()}` : `play:${playedBars}:${width}x${height}`;
+  if (!force && !recording && drawKey === state.lastDrawnWaveKey) {
+    return;
+  }
+  state.lastDrawnWaveKey = drawKey;
 
   const ctx = canvas.getContext("2d");
+  if (!ctx) return;
   ctx.clearRect(0, 0, width, height);
 
   // Subtle center line
@@ -409,21 +431,18 @@ function drawWaveform(bars, { recording = false, progress = 0 } = {}) {
   ctx.lineTo(width, height / 2);
   ctx.stroke();
 
-  const count = bars.length;
   const padX = 12 * dpr;
   const usableW = width - padX * 2;
   const gap = 3 * dpr;
   const barW = Math.max(2 * dpr, (usableW - gap * (count - 1)) / count);
   const maxH = height * 0.78;
   const minH = 4 * dpr;
-  const playedBars = recording ? count : progress * count;
 
   for (let i = 0; i < count; i++) {
     const amp = Math.max(0.03, Math.min(1, bars[i]));
     const h = Math.max(minH, amp * maxH);
     const x = padX + i * (barW + gap);
     const y = (height - h) / 2;
-    const r = Math.min(barW / 2, h / 2);
 
     if (recording) {
       ctx.fillStyle = "#ff5a36";
@@ -433,13 +452,7 @@ function drawWaveform(bars, { recording = false, progress = 0 } = {}) {
       ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
     }
 
-    ctx.beginPath();
-    if (ctx.roundRect) {
-      ctx.roundRect(x, y, barW, h, r);
-    } else {
-      ctx.rect(x, y, barW, h);
-    }
-    ctx.fill();
+    ctx.fillRect(x, y, barW, h);
   }
 }
 
@@ -508,8 +521,13 @@ function setPlayButtonState(playing) {
 
 function startPlaybackLoop() {
   if (state.playbackRaf) cancelAnimationFrame(state.playbackRaf);
-  const tick = () => {
-    if (!state.isScrubbing) syncPlayerUi();
+  state.lastPlaybackUiTick = 0;
+  const tick = (now) => {
+    // Throttle playback UI redraws to ~12 fps (every 80ms) to keep mobile GPU/CPU usage tiny
+    if (!state.isScrubbing && now - state.lastPlaybackUiTick >= 80) {
+      state.lastPlaybackUiTick = now;
+      syncPlayerUi();
+    }
     if (!els.audioPlayer.paused && !els.audioPlayer.ended) {
       state.playbackRaf = requestAnimationFrame(tick);
     } else {
@@ -517,6 +535,13 @@ function startPlaybackLoop() {
     }
   };
   state.playbackRaf = requestAnimationFrame(tick);
+}
+
+function stopPlaybackLoop() {
+  if (state.playbackRaf) {
+    cancelAnimationFrame(state.playbackRaf);
+    state.playbackRaf = null;
+  }
 }
 
 function seekToFraction(frac) {
@@ -624,11 +649,13 @@ function initCustomPlayer() {
   });
 
   audio.addEventListener("pause", () => {
+    stopPlaybackLoop();
     setPlayButtonState(false);
     syncPlayerUi();
   });
 
   audio.addEventListener("ended", () => {
+    stopPlaybackLoop();
     setPlayButtonState(false);
     syncPlayerUi(0);
   });
@@ -898,11 +925,12 @@ async function refreshDiagnostics() {
           : "WebGPU · fp32"
         : "WASM · CPU";
 
+    state.modelCached = Boolean(check.cached);
     if (check.cached) {
       els.modelTitle.textContent = `Model saved on device (${backendLabel})`;
       els.modelDesc.textContent = `Cached locally (${sizeText}) — loads instantly without re-downloading.`;
       els.loadModelBtn.textContent = "Load Model";
-      setStatusPill("", "Cached");
+      setStatusPill(state.activeDevice ? "ready" : "", state.activeDevice ? "Standby (Cached)" : "Cached");
     } else {
       els.modelTitle.textContent = `Cohere Transcribe 2 Nano (${backendLabel})`;
       els.modelDesc.textContent = `One-time ${sizeText} download, then saved on your device for private offline use.`;
@@ -910,6 +938,22 @@ async function refreshDiagnostics() {
       setStatusPill("", "Not Loaded");
     }
   }
+}
+
+/**
+ * On iPhone/mobile Safari, release ONNX WebGPU buffers + Worker WASM heap (~400+ MB)
+ * whenever we are idle, recording, decoding a new file, or playing back audio/subtitles.
+ * Weights stay cached on disk in OPFS so reloading on the next transcription takes ~1-2s.
+ */
+async function releaseModelOnMobileIdle() {
+  if (!isMobileDevice() || !state.modelLoaded || state.transcribing || state.modelLoading) {
+    return;
+  }
+  state.modelLoaded = false;
+  try {
+    await engine.dispose();
+  } catch {}
+  setStatusPill("ready", "Standby (Cached)");
 }
 
 // --- Model Lifecycle ---
@@ -996,16 +1040,26 @@ function setCurrentAudio({ pcm, name, durationSec, blob }) {
   els.recordTimer.classList.remove("recording");
 
   state.waveBars = computeStaticWaveform(pcm);
+  state.lastDrawnWaveKey = "";
   syncPlayerUi(0);
+  drawWaveform(state.waveBars, { recording: false, progress: 0, force: true });
 }
 
 async function runTranscription(pcm, sourceName) {
   if (state.transcribing) return;
   clearError();
 
+  if (!state.modelLoaded && state.modelCached) {
+    els.transcribeStatus.classList.remove("hidden");
+    els.transcribeStatusText.textContent = "Loading model from device…";
+    els.transcribeEta.textContent = "";
+    els.chunkProgressBar.classList.add("hidden");
+  }
+
   try {
     await ensureModelLoaded();
   } catch {
+    els.transcribeStatus.classList.add("hidden");
     return;
   }
 
@@ -1028,9 +1082,9 @@ async function runTranscription(pcm, sourceName) {
 
   const startedAt = performance.now();
   const mobile = isMobileDevice();
-  // Shorter chunks on iPhone/mobile cut peak WebGPU encoder activation RAM by ~60 MB
-  const chunkSec = mobile ? 20 : CHUNK_SECONDS;
-  const overlapSec = mobile ? 4 : OVERLAP_SECONDS;
+  // Shorter chunks (15s) on iPhone/mobile keep peak WebGPU encoder activations low (~340 MB)
+  const chunkSec = mobile ? 15 : CHUNK_SECONDS;
+  const overlapSec = mobile ? 3 : OVERLAP_SECONDS;
   const durationSec = pcm.length / SAMPLE_RATE;
   const chunks = splitAudioIntoChunks(pcm, chunkSec, overlapSec);
   const segments = [];
@@ -1177,7 +1231,11 @@ async function runTranscription(pcm, sourceName) {
     els.transcribeStatus.classList.add("hidden");
     els.retranscribeBtn.disabled = false;
     els.sampleBtn.disabled = false;
-    if (state.modelLoaded) {
+    if (isMobileDevice()) {
+      // Immediately reclaim ~400+ MB of WebGPU + WASM memory on iPhone so audio playback,
+      // subtitle scrubbing, and starting a new transcription never hit Safari's Jetsam limit.
+      await releaseModelOnMobileIdle();
+    } else if (state.modelLoaded) {
       const label = `${state.activeDevice === "webgpu" ? "WebGPU" : "WASM"} · ${state.activePrecision}`;
       setStatusPill("ready", label);
     }
@@ -1226,11 +1284,13 @@ async function toggleRecording() {
     return;
   }
 
-  // Stop any playing preview before starting mic
+  // Stop any playing preview and free GPU memory on mobile before opening mic
   els.audioPlayer.pause();
+  stopPlaybackLoop();
+  await releaseModelOnMobileIdle();
 
   state.waveBars = new Array(72).fill(0.05);
-  drawWaveform(state.waveBars, { recording: true });
+  drawWaveform(state.waveBars, { recording: true, force: true });
 
   const recorder = new MicRecorder({
     onLevel: (level) => {
@@ -1270,6 +1330,15 @@ async function handleAudioFile(file) {
   clearError();
   els.captureHint.textContent = `Decoding ${file.name}…`;
 
+  // Free previous audio & mobile GPU model BEFORE decoding the new file so RAM never spikes
+  els.audioPlayer.pause();
+  stopPlaybackLoop();
+  if (state.currentAudio) {
+    if (state.currentAudio.url) URL.revokeObjectURL(state.currentAudio.url);
+    state.currentAudio = null;
+  }
+  await releaseModelOnMobileIdle();
+
   try {
     const arrayBuffer = await file.arrayBuffer();
     const decoded = await decodeAudioFile(arrayBuffer);
@@ -1294,6 +1363,10 @@ async function handleTrySample() {
   clearError();
   els.sampleBtn.disabled = true;
   els.captureHint.textContent = "Fetching official Cohere sample clip…";
+
+  els.audioPlayer.pause();
+  stopPlaybackLoop();
+  await releaseModelOnMobileIdle();
 
   try {
     const res = await fetch(SAMPLE_AUDIO_URL, { mode: "cors", credentials: "omit" });
@@ -1527,13 +1600,16 @@ function initControls() {
   });
 
   window.addEventListener("resize", () => {
+    measureWaveformCanvas();
     drawWaveform(state.waveBars, {
       recording: state.recording,
       progress: state.playbackProgress,
+      force: true,
     });
   });
 
-  drawWaveform(state.waveBars, { recording: false, progress: 0 });
+  measureWaveformCanvas();
+  drawWaveform(state.waveBars, { recording: false, progress: 0, force: true });
   renderHistory();
   restoreDraftIfPresent();
 }
