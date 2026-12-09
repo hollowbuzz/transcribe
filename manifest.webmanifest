@@ -1,0 +1,17 @@
+{
+  "name": "Cohere Transcribe Nano",
+  "short_name": "Transcribe",
+  "description": "Private, on-device speech-to-text powered by Cohere Transcribe 2 Nano in your browser.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b0c10",
+  "theme_color": "#0b0c10",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,904 @@
+import {
+  LANGUAGES,
+  LANGUAGE_NAMES,
+  SAMPLE_AUDIO_URL,
+  SAMPLE_RATE,
+} from "./config.js";
+import { EngineClient } from "./engine-client.js";
+import { MicRecorder, decodeAudioFile, encodeWav } from "./audio.js";
+import { clearModelCache, getCacheStats } from "./storage.js";
+
+const HISTORY_KEY = "cohere_nano_transcript_history_v1";
+const PREFS_KEY = "cohere_nano_prefs_v1";
+
+const $ = (id) => document.getElementById(id);
+
+const els = {
+  statusPill: $("statusPill"),
+  statusDot: $("statusDot"),
+  statusText: $("statusText"),
+
+  modelCard: $("modelCard"),
+  modelTitle: $("modelTitle"),
+  modelDesc: $("modelDesc"),
+  loadModelBtn: $("loadModelBtn"),
+  progressWrap: $("progressWrap"),
+  progressFill: $("progressFill"),
+  progressLabel: $("progressLabel"),
+  progressSize: $("progressSize"),
+
+  errorBanner: $("errorBanner"),
+  errorText: $("errorText"),
+  dismissErrorBtn: $("dismissErrorBtn"),
+
+  dropZone: $("dropZone"),
+  waveformCanvas: $("waveformCanvas"),
+  recordTimer: $("recordTimer"),
+  recordBtn: $("recordBtn"),
+  audioFileInput: $("audioFileInput"),
+  sampleBtn: $("sampleBtn"),
+  captureHint: $("captureHint"),
+
+  languageSelect: $("languageSelect"),
+  modeButtons: [...document.querySelectorAll(".seg-btn")],
+
+  audioStrip: $("audioStrip"),
+  audioName: $("audioName"),
+  audioDuration: $("audioDuration"),
+  audioPlayer: $("audioPlayer"),
+  retranscribeBtn: $("retranscribeBtn"),
+
+  transcriptBadges: $("transcriptBadges"),
+  cancelBtn: $("cancelBtn"),
+  copyBtn: $("copyBtn"),
+  downloadTxtBtn: $("downloadTxtBtn"),
+  clearTranscriptBtn: $("clearTranscriptBtn"),
+  transcribeStatus: $("transcribeStatus"),
+  transcribeStatusText: $("transcribeStatusText"),
+  transcriptOutput: $("transcriptOutput"),
+  segmentsWrap: $("segmentsWrap"),
+  segmentsList: $("segmentsList"),
+
+  enginePanel: $("enginePanel"),
+  cacheSizeSummary: $("cacheSizeSummary"),
+  backendSelect: $("backendSelect"),
+  diagWebGpu: $("diagWebGpu"),
+  diagFp16: $("diagFp16"),
+  diagThread: $("diagThread"),
+  diagStorage: $("diagStorage"),
+  reloadModelBtn: $("reloadModelBtn"),
+  clearCacheBtn: $("clearCacheBtn"),
+
+  historyPanel: $("historyPanel"),
+  historyCount: $("historyCount"),
+  historyList: $("historyList"),
+  clearHistoryBtn: $("clearHistoryBtn"),
+};
+
+const engine = new EngineClient();
+
+const state = {
+  modelLoaded: false,
+  modelLoading: false,
+  loadPromise: null,
+  transcribing: false,
+  recording: false,
+  mode: "clean",
+  language: "",
+  preferredDevice: "auto",
+  activeDevice: null,
+  activePrecision: null,
+  currentAudio: null, // { pcm: Float32Array, name: string, durationSec: number, url: string }
+  currentTranscript: "",
+  recorder: null,
+  timerInterval: null,
+  waveBars: new Array(72).fill(0.05),
+  wakeLock: null,
+};
+
+// --- Helpers ---
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 MB";
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+  return `${(bytes / 1e6).toFixed(1)} MB`;
+}
+
+function formatTime(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function showError(message) {
+  els.errorText.textContent = message;
+  els.errorBanner.classList.remove("hidden");
+}
+
+function clearError() {
+  els.errorBanner.classList.add("hidden");
+  els.errorText.textContent = "";
+}
+
+function setStatusPill(kind, text) {
+  els.statusDot.className = `status-dot ${kind || ""}`;
+  els.statusText.textContent = text;
+}
+
+async function acquireWakeLock() {
+  if (state.wakeLock || !navigator.wakeLock?.request) return;
+  try {
+    state.wakeLock = await navigator.wakeLock.request("screen");
+    state.wakeLock.addEventListener("release", () => {
+      state.wakeLock = null;
+    });
+  } catch {
+    // Wake Lock unsupported or denied
+  }
+}
+
+async function releaseWakeLock() {
+  if (!state.wakeLock) return;
+  try {
+    await state.wakeLock.release();
+  } catch {}
+  state.wakeLock = null;
+}
+
+// --- Preferences & History ---
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return;
+    const prefs = JSON.parse(raw);
+    if (typeof prefs.language === "string") state.language = prefs.language;
+    if (prefs.mode === "verbatim" || prefs.mode === "clean") state.mode = prefs.mode;
+    if (["auto", "webgpu", "wasm"].includes(prefs.preferredDevice)) {
+      state.preferredDevice = prefs.preferredDevice;
+    }
+  } catch {}
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        language: state.language,
+        mode: state.mode,
+        preferredDevice: state.preferredDevice,
+      })
+    );
+  } catch {}
+}
+
+function getHistory() {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistoryItem(item) {
+  if (!item.text?.trim()) return;
+  try {
+    const list = getHistory();
+    list.unshift(item);
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, 20)));
+    renderHistory();
+  } catch {}
+}
+
+function renderHistory() {
+  const list = getHistory();
+  els.historyCount.textContent = String(list.length);
+  if (!list.length) {
+    els.historyPanel.classList.add("hidden");
+    return;
+  }
+  els.historyPanel.classList.remove("hidden");
+  els.historyList.innerHTML = "";
+
+  for (const item of list) {
+    const el = document.createElement("div");
+    el.className = "history-item";
+
+    const head = document.createElement("div");
+    head.className = "history-item-head";
+    const when = new Date(item.createdAt).toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    const lang = item.language ? LANGUAGE_NAMES[item.language] || item.language : "Auto";
+    const meta = document.createElement("span");
+    meta.textContent = `${item.source} · ${lang} · ${when}`;
+
+    const copySmall = document.createElement("button");
+    copySmall.className = "btn btn-small btn-ghost";
+    copySmall.type = "button";
+    copySmall.textContent = "Copy";
+    copySmall.addEventListener("click", () => copyTextToClipboard(item.text, copySmall));
+
+    head.append(meta, copySmall);
+
+    const textEl = document.createElement("div");
+    textEl.className = "history-item-text";
+    textEl.dir = "auto";
+    textEl.textContent = item.text;
+    textEl.title = "Click to view in transcript panel";
+    textEl.addEventListener("click", () => {
+      setTranscriptText(item.text);
+      renderBadges([
+        item.language ? { text: LANGUAGE_NAMES[item.language] || item.language, cls: "accent" } : null,
+        item.durationSec ? { text: `${item.durationSec.toFixed(1)}s` } : null,
+      ]);
+      els.segmentsWrap.classList.add("hidden");
+    });
+
+    el.append(head, textEl);
+    els.historyList.appendChild(el);
+  }
+}
+
+// --- Waveform Drawing ---
+
+function drawWaveform(bars, active = false) {
+  const canvas = els.waveformCanvas;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = canvas.getBoundingClientRect();
+  const width = Math.max(200, Math.round(rect.width * dpr));
+  const height = Math.max(60, Math.round(rect.height * dpr));
+
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, width, height);
+
+  // Subtle center line
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+  ctx.lineWidth = Math.max(1, dpr);
+  ctx.beginPath();
+  ctx.moveTo(0, height / 2);
+  ctx.lineTo(width, height / 2);
+  ctx.stroke();
+
+  const count = bars.length;
+  const padX = 12 * dpr;
+  const usableW = width - padX * 2;
+  const gap = 3 * dpr;
+  const barW = Math.max(2 * dpr, (usableW - gap * (count - 1)) / count);
+  const maxH = height * 0.78;
+  const minH = 4 * dpr;
+
+  ctx.fillStyle = active ? "#ff5a36" : "rgba(255, 255, 255, 0.24)";
+
+  for (let i = 0; i < count; i++) {
+    const amp = Math.max(0.03, Math.min(1, bars[i]));
+    const h = Math.max(minH, amp * maxH);
+    const x = padX + i * (barW + gap);
+    const y = (height - h) / 2;
+    const r = Math.min(barW / 2, h / 2);
+
+    ctx.beginPath();
+    if (ctx.roundRect) {
+      ctx.roundRect(x, y, barW, h, r);
+    } else {
+      ctx.rect(x, y, barW, h);
+    }
+    ctx.fill();
+  }
+}
+
+function computeStaticWaveform(pcm, barCount = 72) {
+  const bars = new Array(barCount).fill(0.04);
+  if (!pcm?.length) return bars;
+  const step = Math.max(1, Math.floor(pcm.length / barCount));
+  let maxPeak = 0.01;
+  for (let b = 0; b < barCount; b++) {
+    const start = b * step;
+    const end = Math.min(pcm.length, start + step);
+    let peak = 0;
+    for (let i = start; i < end; i++) {
+      const a = Math.abs(pcm[i]);
+      if (a > peak) peak = a;
+    }
+    bars[b] = peak;
+    if (peak > maxPeak) maxPeak = peak;
+  }
+  return bars.map((v) => Math.max(0.05, v / maxPeak));
+}
+
+// --- Transcript UI ---
+
+function setTranscriptText(text) {
+  state.currentTranscript = text || "";
+  if (state.currentTranscript) {
+    els.transcriptOutput.textContent = state.currentTranscript;
+    els.transcriptOutput.classList.remove("empty");
+    els.copyBtn.disabled = false;
+    els.downloadTxtBtn.disabled = false;
+    els.clearTranscriptBtn.disabled = false;
+  } else {
+    els.transcriptOutput.textContent = "Your on-device transcript will appear here.";
+    els.transcriptOutput.classList.add("empty");
+    els.copyBtn.disabled = true;
+    els.downloadTxtBtn.disabled = true;
+    els.clearTranscriptBtn.disabled = true;
+  }
+}
+
+function renderBadges(items) {
+  els.transcriptBadges.innerHTML = "";
+  for (const item of items) {
+    if (!item) continue;
+    const span = document.createElement("span");
+    span.className = `badge ${item.cls || ""}`;
+    span.textContent = item.text;
+    els.transcriptBadges.appendChild(span);
+  }
+}
+
+function renderSegments(segments) {
+  if (!segments || segments.length <= 1) {
+    els.segmentsWrap.classList.add("hidden");
+    els.segmentsList.innerHTML = "";
+    return;
+  }
+  els.segmentsWrap.classList.remove("hidden");
+  els.segmentsList.innerHTML = "";
+  for (const seg of segments) {
+    if (!seg.text) continue;
+    const row = document.createElement("div");
+    row.className = "segment-item";
+
+    const time = document.createElement("span");
+    time.className = "segment-time mono";
+    time.textContent = `${formatTime(seg.startSec)}–${formatTime(seg.endSec)}`;
+
+    const txt = document.createElement("span");
+    txt.dir = "auto";
+    txt.textContent = seg.text;
+
+    row.append(time, txt);
+    els.segmentsList.appendChild(row);
+  }
+}
+
+async function copyTextToClipboard(text, btn) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Fallback for older iOS Safari contexts
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+  if (btn) {
+    const orig = btn.textContent;
+    btn.textContent = "Copied";
+    setTimeout(() => {
+      btn.textContent = orig;
+    }, 1500);
+  }
+}
+
+// --- Storage & Diagnostics ---
+
+async function refreshDiagnostics() {
+  const hostInfo = await engine.init();
+  const cacheStats = await getCacheStats();
+  const check = await engine.checkCached(state.preferredDevice);
+
+  const gpuLabel = hostInfo.caps.hasWebGpu
+    ? hostInfo.caps.adapterInfo || "WebGPU Ready"
+    : "Unavailable (WASM)";
+  els.diagWebGpu.textContent = gpuLabel;
+  els.diagFp16.textContent = hostInfo.caps.hasShaderF16 ? "Supported" : "Fallback (fp32)";
+  els.diagThread.textContent =
+    hostInfo.mode === "worker" ? "Web Worker" : "Main Thread (WebGPU)";
+  els.diagStorage.textContent =
+    cacheStats.bytes > 0
+      ? `${formatBytes(cacheStats.bytes)} (${cacheStats.files} files)`
+      : "Empty";
+  els.cacheSizeSummary.textContent =
+    cacheStats.bytes > 0 ? formatBytes(cacheStats.bytes) : "Not cached";
+
+  if (!state.modelLoaded && !state.modelLoading) {
+    const sizeText = check.totalBytes ? formatBytes(check.totalBytes) : "~269 MB";
+    const backendLabel =
+      check.device === "webgpu"
+        ? check.encoderName.includes("fp16")
+          ? "WebGPU · fp16"
+          : "WebGPU · fp32"
+        : "WASM · CPU";
+
+    if (check.cached) {
+      els.modelTitle.textContent = `Model cached on device (${backendLabel})`;
+      els.modelDesc.textContent = `Stored locally (${sizeText}). Load instantly without downloading.`;
+      els.loadModelBtn.textContent = "Load Model";
+      setStatusPill("", "Cached");
+    } else {
+      els.modelTitle.textContent = `Cohere Transcribe 2 Nano (${backendLabel})`;
+      els.modelDesc.textContent = `One-time ${sizeText} download, then cached locally on your device.`;
+      els.loadModelBtn.textContent = `Download (${sizeText})`;
+      setStatusPill("", "Not Loaded");
+    }
+  }
+}
+
+// --- Model Lifecycle ---
+
+async function ensureModelLoaded() {
+  if (state.modelLoaded) return;
+  if (state.loadPromise) return state.loadPromise;
+
+  clearError();
+  state.modelLoading = true;
+  els.loadModelBtn.disabled = true;
+  els.progressWrap.classList.remove("hidden");
+  els.progressFill.style.width = "3%";
+  els.progressLabel.textContent = "Starting…";
+  els.progressSize.textContent = "";
+  setStatusPill("busy", "Loading…");
+  await acquireWakeLock();
+
+  state.loadPromise = (async () => {
+    try {
+      const info = await engine.load({
+        preferredDevice: state.preferredDevice,
+        onProgress: (p) => {
+          const pct = Math.max(2, Math.min(100, Math.round((p.progress || 0) * 100)));
+          els.progressFill.style.width = `${pct}%`;
+          els.progressLabel.textContent = p.message || "Loading…";
+          if (p.totalBytes && p.loadedBytes != null) {
+            els.progressSize.textContent = `${formatBytes(p.loadedBytes)} / ${formatBytes(p.totalBytes)}`;
+          } else {
+            els.progressSize.textContent = `${pct}%`;
+          }
+        },
+      });
+
+      state.modelLoaded = true;
+      state.activeDevice = info.device;
+      state.activePrecision = info.precision;
+
+      const label = `${info.device === "webgpu" ? "WebGPU" : "WASM"} · ${info.precision}`;
+      setStatusPill("ready", label);
+      els.modelCard.classList.add("hidden");
+      await refreshDiagnostics();
+    } catch (err) {
+      state.modelLoaded = false;
+      setStatusPill("error", "Load Failed");
+      els.progressWrap.classList.add("hidden");
+      els.loadModelBtn.disabled = false;
+      showError(`Model load error: ${err?.message || err}`);
+      throw err;
+    } finally {
+      state.modelLoading = false;
+      state.loadPromise = null;
+      if (!state.recording && !state.transcribing) {
+        await releaseWakeLock();
+      }
+    }
+  })();
+
+  return state.loadPromise;
+}
+
+// --- Audio Loading & Transcription ---
+
+function setCurrentAudio({ pcm, name, durationSec, blob }) {
+  if (state.currentAudio?.url) {
+    URL.revokeObjectURL(state.currentAudio.url);
+  }
+  const wavBlob = blob || encodeWav(pcm, SAMPLE_RATE);
+  const url = URL.createObjectURL(wavBlob);
+  state.currentAudio = { pcm, name, durationSec, url };
+
+  els.audioName.textContent = name;
+  els.audioDuration.textContent = formatTime(durationSec);
+  els.audioPlayer.src = url;
+  els.audioStrip.classList.remove("hidden");
+  els.recordTimer.textContent = formatTime(durationSec);
+  els.recordTimer.classList.remove("recording");
+
+  state.waveBars = computeStaticWaveform(pcm);
+  drawWaveform(state.waveBars, false);
+}
+
+async function runTranscription(pcm, sourceName) {
+  if (state.transcribing) return;
+  clearError();
+
+  try {
+    await ensureModelLoaded();
+  } catch {
+    return;
+  }
+
+  state.transcribing = true;
+  els.cancelBtn.classList.remove("hidden");
+  els.retranscribeBtn.disabled = true;
+  els.sampleBtn.disabled = true;
+  els.transcribeStatus.classList.remove("hidden");
+  els.transcribeStatusText.textContent = "Extracting audio features…";
+  setStatusPill("busy", "Transcribing…");
+  renderBadges([]);
+  els.segmentsWrap.classList.add("hidden");
+  await acquireWakeLock();
+
+  try {
+    const result = await engine.transcribe(pcm, {
+      language: state.language,
+      mode: state.mode,
+      onProgress: ({ chunkIndex, totalChunks }) => {
+        if (totalChunks > 1) {
+          els.transcribeStatusText.textContent = `Transcribing chunk ${chunkIndex + 1} of ${totalChunks}…`;
+        } else {
+          els.transcribeStatusText.textContent = "Decoding speech on-device…";
+        }
+      },
+      onPartial: ({ text, language }) => {
+        if (text) setTranscriptText(text);
+        if (language) {
+          renderBadges([{ text: LANGUAGE_NAMES[language] || language, cls: "accent" }]);
+        }
+      },
+    });
+
+    setTranscriptText(result.text || "(No speech detected)");
+    renderSegments(result.segments);
+
+    const badges = [];
+    if (result.language) {
+      badges.push({
+        text: LANGUAGE_NAMES[result.language] || result.language,
+        cls: "accent",
+      });
+    }
+    badges.push({ text: state.mode === "clean" ? "Clean" : "Verbatim" });
+    if (result.realtimeFactor > 0) {
+      badges.push({
+        text: `${result.realtimeFactor.toFixed(1)}× realtime · ${(result.elapsedMs / 1000).toFixed(2)}s`,
+        cls: "ok",
+      });
+    }
+    if (result.aborted) {
+      badges.push({ text: "Stopped early" });
+    }
+    renderBadges(badges);
+
+    if (result.text && !result.aborted) {
+      saveHistoryItem({
+        text: result.text,
+        language: result.language,
+        durationSec: result.durationSec,
+        source: sourceName,
+        createdAt: Date.now(),
+      });
+    }
+  } catch (err) {
+    showError(`Transcription failed: ${err?.message || err}`);
+  } finally {
+    state.transcribing = false;
+    els.cancelBtn.classList.add("hidden");
+    els.transcribeStatus.classList.add("hidden");
+    els.retranscribeBtn.disabled = false;
+    els.sampleBtn.disabled = false;
+    if (state.modelLoaded) {
+      const label = `${state.activeDevice === "webgpu" ? "WebGPU" : "WASM"} · ${state.activePrecision}`;
+      setStatusPill("ready", label);
+    }
+    if (!state.recording) {
+      await releaseWakeLock();
+    }
+  }
+}
+
+// --- Recording ---
+
+async function toggleRecording() {
+  if (state.transcribing) return;
+  clearError();
+
+  if (state.recording) {
+    // Stop recording and transcribe
+    state.recording = false;
+    els.recordBtn.classList.remove("recording");
+    els.recordBtn.setAttribute("aria-label", "Start recording");
+    els.captureHint.textContent = "Processing recorded audio…";
+    if (state.timerInterval) {
+      clearInterval(state.timerInterval);
+      state.timerInterval = null;
+    }
+
+    try {
+      const rec = await state.recorder.stop();
+      state.recorder = null;
+      if (!rec || rec.durationSec < 0.15) {
+        els.captureHint.textContent = "Recording was too short. Tap record and speak clearly.";
+        await releaseWakeLock();
+        return;
+      }
+      setCurrentAudio({
+        pcm: rec.pcm,
+        name: `Voice Recording (${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`,
+        durationSec: rec.durationSec,
+        blob: rec.wavBlob,
+      });
+      els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+      await runTranscription(rec.pcm, "Microphone");
+    } catch (err) {
+      showError(`Recording error: ${err?.message || err}`);
+      await releaseWakeLock();
+    }
+    return;
+  }
+
+  // Start recording
+  state.waveBars = new Array(72).fill(0.05);
+  drawWaveform(state.waveBars, true);
+
+  const recorder = new MicRecorder({
+    onLevel: (level) => {
+      state.waveBars.shift();
+      state.waveBars.push(Math.max(0.06, level));
+      drawWaveform(state.waveBars, true);
+    },
+  });
+
+  try {
+    await recorder.start();
+    state.recorder = recorder;
+    state.recording = true;
+    els.recordBtn.classList.add("recording");
+    els.recordBtn.setAttribute("aria-label", "Stop recording");
+    els.recordTimer.textContent = "00:00";
+    els.recordTimer.classList.add("recording");
+    els.captureHint.textContent = "Recording… tap the stop square when finished.";
+    await acquireWakeLock();
+
+    state.timerInterval = setInterval(() => {
+      if (state.recorder) {
+        els.recordTimer.textContent = formatTime(state.recorder.getElapsedSec());
+      }
+    }, 200);
+  } catch (err) {
+    showError(err?.message || String(err));
+    drawWaveform(state.waveBars, false);
+  }
+}
+
+// --- File Upload & Sample ---
+
+async function handleAudioFile(file) {
+  if (!file || state.recording || state.transcribing) return;
+  clearError();
+  els.captureHint.textContent = `Decoding ${file.name}…`;
+
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const decoded = await decodeAudioFile(arrayBuffer);
+    setCurrentAudio({
+      pcm: decoded.pcm,
+      name: file.name,
+      durationSec: decoded.durationSec,
+    });
+    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    await runTranscription(decoded.pcm, file.name);
+  } catch (err) {
+    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    showError(`Could not decode audio file: ${err?.message || err}`);
+  }
+}
+
+async function handleTrySample() {
+  if (state.recording || state.transcribing) return;
+  clearError();
+  els.sampleBtn.disabled = true;
+  els.captureHint.textContent = "Fetching official Cohere sample clip…";
+
+  try {
+    const res = await fetch(SAMPLE_AUDIO_URL, { mode: "cors", credentials: "omit" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const arrayBuffer = await res.arrayBuffer();
+    const decoded = await decodeAudioFile(arrayBuffer);
+    setCurrentAudio({
+      pcm: decoded.pcm,
+      name: "Cohere Test Clip (English)",
+      durationSec: decoded.durationSec,
+      blob: new Blob([arrayBuffer], { type: "audio/wav" }),
+    });
+    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    await runTranscription(decoded.pcm, "Sample Clip");
+  } catch (err) {
+    els.captureHint.textContent = "Tap record, pick a Voice Memo / audio file, or drop audio here.";
+    showError(`Could not load sample audio: ${err?.message || err}`);
+  } finally {
+    els.sampleBtn.disabled = false;
+  }
+}
+
+// --- Event Wiring & Init ---
+
+function initControls() {
+  loadPrefs();
+
+  // Languages
+  els.languageSelect.innerHTML = "";
+  for (const lang of LANGUAGES) {
+    const opt = document.createElement("option");
+    opt.value = lang.code;
+    opt.textContent = lang.label;
+    els.languageSelect.appendChild(opt);
+  }
+  els.languageSelect.value = state.language;
+  els.languageSelect.addEventListener("change", () => {
+    state.language = els.languageSelect.value;
+    savePrefs();
+  });
+
+  // Clean / Verbatim mode
+  const syncModeUi = () => {
+    for (const btn of els.modeButtons) {
+      const active = btn.dataset.mode === state.mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+    }
+  };
+  syncModeUi();
+  for (const btn of els.modeButtons) {
+    btn.addEventListener("click", () => {
+      state.mode = btn.dataset.mode;
+      syncModeUi();
+      savePrefs();
+    });
+  }
+
+  // Backend preference
+  els.backendSelect.value = state.preferredDevice;
+  els.backendSelect.addEventListener("change", async () => {
+    state.preferredDevice = els.backendSelect.value;
+    savePrefs();
+    if (state.modelLoaded) {
+      state.modelLoaded = false;
+      els.modelCard.classList.remove("hidden");
+      els.loadModelBtn.disabled = false;
+      await engine.dispose();
+    }
+    await refreshDiagnostics();
+  });
+
+  // Buttons
+  els.statusPill.addEventListener("click", () => {
+    els.enginePanel.open = !els.enginePanel.open;
+    els.statusPill.setAttribute("aria-expanded", String(els.enginePanel.open));
+    if (els.enginePanel.open) {
+      els.enginePanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  });
+
+  els.loadModelBtn.addEventListener("click", () => {
+    ensureModelLoaded().catch(() => {});
+  });
+
+  els.reloadModelBtn.addEventListener("click", async () => {
+    if (state.transcribing || state.modelLoading) return;
+    state.modelLoaded = false;
+    await engine.dispose();
+    els.modelCard.classList.remove("hidden");
+    els.loadModelBtn.disabled = false;
+    await ensureModelLoaded().catch(() => {});
+  });
+
+  els.clearCacheBtn.addEventListener("click", async () => {
+    if (state.modelLoading || state.transcribing) return;
+    await engine.dispose();
+    state.modelLoaded = false;
+    await clearModelCache();
+    els.modelCard.classList.remove("hidden");
+    els.progressWrap.classList.add("hidden");
+    els.loadModelBtn.disabled = false;
+    await refreshDiagnostics();
+  });
+
+  els.dismissErrorBtn.addEventListener("click", clearError);
+  els.recordBtn.addEventListener("click", toggleRecording);
+  els.sampleBtn.addEventListener("click", handleTrySample);
+
+  els.audioFileInput.addEventListener("change", (ev) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (file) handleAudioFile(file);
+  });
+
+  // Drag & Drop support
+  const dz = els.dropZone;
+  dz.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    dz.classList.add("drag-over");
+  });
+  dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+  dz.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    dz.classList.remove("drag-over");
+    const file = ev.dataTransfer?.files?.[0];
+    if (file) handleAudioFile(file);
+  });
+
+  els.retranscribeBtn.addEventListener("click", () => {
+    if (state.currentAudio) {
+      runTranscription(state.currentAudio.pcm, state.currentAudio.name);
+    }
+  });
+
+  els.cancelBtn.addEventListener("click", () => {
+    engine.abort().catch(() => {});
+    els.transcribeStatusText.textContent = "Stopping…";
+  });
+
+  els.copyBtn.addEventListener("click", () => {
+    copyTextToClipboard(state.currentTranscript, els.copyBtn);
+  });
+
+  els.downloadTxtBtn.addEventListener("click", () => {
+    if (!state.currentTranscript) return;
+    const blob = new Blob([state.currentTranscript + "\n"], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `transcript-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  els.clearTranscriptBtn.addEventListener("click", () => {
+    setTranscriptText("");
+    renderBadges([]);
+    els.segmentsWrap.classList.add("hidden");
+  });
+
+  els.clearHistoryBtn.addEventListener("click", () => {
+    try {
+      localStorage.removeItem(HISTORY_KEY);
+    } catch {}
+    renderHistory();
+  });
+
+  window.addEventListener("resize", () => {
+    drawWaveform(state.waveBars, state.recording);
+  });
+
+  drawWaveform(state.waveBars, false);
+  renderHistory();
+}
+
+async function boot() {
+  initControls();
+  try {
+    await refreshDiagnostics();
+  } catch (err) {
+    setStatusPill("error", "Error");
+    showError(`Initialization failed: ${err?.message || err}`);
+  }
+}
+
+boot();

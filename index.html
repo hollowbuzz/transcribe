@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0b0c10" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="Transcribe" />
+    <title>Cohere Transcribe 2 Nano — On-Device Speech to Text</title>
+    <meta
+      name="description"
+      content="Private on-device audio transcription using Cohere Transcribe 2 Nano directly in your browser via WebGPU and WebAssembly."
+    />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./css/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="./icon.svg" alt="" class="brand-icon" width="32" height="32" />
+          <div>
+            <h1 class="brand-title">Transcribe Nano</h1>
+            <p class="brand-sub">Cohere Transcribe 2 Nano · 100% On-Device</p>
+          </div>
+        </div>
+        <button
+          id="statusPill"
+          class="status-pill"
+          type="button"
+          aria-expanded="false"
+          aria-controls="enginePanel"
+          title="Engine & Storage settings"
+        >
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">Checking…</span>
+        </button>
+      </header>
+
+      <!-- Model Setup / Progress Banner -->
+      <section class="card model-card" id="modelCard" aria-live="polite">
+        <div class="model-row">
+          <div class="model-info">
+            <div class="model-title" id="modelTitle">Ready to load model</div>
+            <div class="model-desc" id="modelDesc">
+              4-bit quantized weights (~269 MB) are cached locally on your device after the first download.
+            </div>
+          </div>
+          <button id="loadModelBtn" class="btn btn-primary" type="button">
+            Download &amp; Load
+          </button>
+        </div>
+        <div class="progress-wrap hidden" id="progressWrap">
+          <div class="progress-bar">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="progressLabel">Preparing…</span>
+            <span id="progressSize" class="mono"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Error Alert -->
+      <div class="alert hidden" id="errorBanner" role="alert">
+        <span id="errorText"></span>
+        <button id="dismissErrorBtn" class="icon-btn" type="button" aria-label="Dismiss error">
+          ✕
+        </button>
+      </div>
+
+      <!-- Studio Capture Card -->
+      <section class="card studio-card" id="dropZone">
+        <div class="visualizer-wrap">
+          <canvas id="waveformCanvas" width="600" height="84" aria-hidden="true"></canvas>
+          <div class="timer-overlay mono" id="recordTimer">00:00</div>
+        </div>
+
+        <div class="capture-actions">
+          <button
+            id="recordBtn"
+            class="record-btn"
+            type="button"
+            aria-label="Start recording"
+          >
+            <span class="record-core"></span>
+          </button>
+
+          <div class="capture-side-actions">
+            <label class="btn btn-secondary file-btn" for="audioFileInput">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+              <span>Audio File</span>
+            </label>
+            <input
+              id="audioFileInput"
+              type="file"
+              accept="audio/*,.wav,.mp3,.m4a,.mp4,.ogg,.webm,.flac,.aac"
+              class="sr-only"
+            />
+
+            <button id="sampleBtn" class="btn btn-ghost" type="button">
+              Try Sample
+            </button>
+          </div>
+        </div>
+
+        <p class="capture-hint" id="captureHint">
+          Tap record, pick a Voice Memo / audio file, or drop audio here.
+        </p>
+
+        <!-- Language & Mode Controls -->
+        <div class="controls-bar">
+          <label class="control-field">
+            <span class="control-label">Language</span>
+            <select id="languageSelect" class="select-input"></select>
+          </label>
+
+          <div class="control-field">
+            <span class="control-label">Mode</span>
+            <div class="segmented" role="radiogroup" aria-label="Transcript mode">
+              <button
+                type="button"
+                class="seg-btn active"
+                data-mode="clean"
+                aria-checked="true"
+                role="radio"
+              >
+                Clean
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                data-mode="verbatim"
+                aria-checked="false"
+                role="radio"
+              >
+                Verbatim
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Loaded Audio Player Strip -->
+        <div class="audio-strip hidden" id="audioStrip">
+          <div class="audio-strip-top">
+            <div class="audio-meta">
+              <span class="audio-name" id="audioName">Recording</span>
+              <span class="audio-dur mono" id="audioDuration">0:00</span>
+            </div>
+            <button id="retranscribeBtn" class="btn btn-small btn-secondary" type="button">
+              Re-transcribe
+            </button>
+          </div>
+          <audio id="audioPlayer" controls preload="metadata"></audio>
+        </div>
+      </section>
+
+      <!-- Transcript Output Card -->
+      <section class="card transcript-card">
+        <div class="transcript-header">
+          <div class="transcript-heading">
+            <h2>Transcript</h2>
+            <div class="badges" id="transcriptBadges"></div>
+          </div>
+          <div class="transcript-actions">
+            <button id="cancelBtn" class="btn btn-small btn-danger hidden" type="button">
+              Stop
+            </button>
+            <button id="copyBtn" class="btn btn-small btn-secondary" type="button" disabled>
+              Copy
+            </button>
+            <button id="downloadTxtBtn" class="btn btn-small btn-ghost" type="button" disabled>
+              .txt
+            </button>
+            <button id="clearTranscriptBtn" class="btn btn-small btn-ghost" type="button" disabled>
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <div class="transcribe-status hidden" id="transcribeStatus">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="transcribeStatusText">Transcribing…</span>
+        </div>
+
+        <div
+          id="transcriptOutput"
+          class="transcript-body empty"
+          dir="auto"
+          aria-live="polite"
+        >Your on-device transcript will appear here.</div>
+
+        <div id="segmentsWrap" class="segments-wrap hidden">
+          <div class="segments-title">Segments</div>
+          <div id="segmentsList" class="segments-list"></div>
+        </div>
+      </section>
+
+      <!-- Engine & Diagnostics Drawer -->
+      <details class="card drawer" id="enginePanel">
+        <summary class="drawer-summary">
+          <span>Engine &amp; Device Storage</span>
+          <span class="mono drawer-meta" id="cacheSizeSummary"></span>
+        </summary>
+        <div class="drawer-body">
+          <div class="settings-row">
+            <label for="backendSelect" class="control-label">Execution Backend</label>
+            <select id="backendSelect" class="select-input">
+              <option value="auto">Auto (WebGPU → WASM)</option>
+              <option value="webgpu">WebGPU (GPU)</option>
+              <option value="wasm">WebAssembly (CPU)</option>
+            </select>
+          </div>
+
+          <dl class="diag-grid">
+            <div>
+              <dt>Accelerator</dt>
+              <dd id="diagWebGpu" class="mono">—</dd>
+            </div>
+            <div>
+              <dt>FP16 Shaders</dt>
+              <dd id="diagFp16" class="mono">—</dd>
+            </div>
+            <div>
+              <dt>Runtime Thread</dt>
+              <dd id="diagThread" class="mono">—</dd>
+            </div>
+            <div>
+              <dt>Cached Storage</dt>
+              <dd id="diagStorage" class="mono">—</dd>
+            </div>
+          </dl>
+
+          <p class="diag-note">
+            Audio never leaves your device. Weights are loaded directly from
+            <a
+              href="https://huggingface.co/rjwittams/cohere-transcribe-2-nano-onnx-q4"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Hugging Face (4-bit ONNX, Apache 2.0)</a
+            >
+            and stored locally in your browser's OPFS / Cache storage. On iPhone, iOS 26+ Safari
+            accelerates inference with WebGPU; older versions run via WebAssembly.
+          </p>
+
+          <div class="drawer-actions">
+            <button id="reloadModelBtn" class="btn btn-small btn-secondary" type="button">
+              Reload Engine
+            </button>
+            <button id="clearCacheBtn" class="btn btn-small btn-danger-outline" type="button">
+              Clear Cached Model
+            </button>
+          </div>
+        </div>
+      </details>
+
+      <!-- Recent History -->
+      <details class="card drawer hidden" id="historyPanel">
+        <summary class="drawer-summary">
+          <span>Recent Transcripts</span>
+          <span class="mono drawer-meta" id="historyCount">0</span>
+        </summary>
+        <div class="drawer-body">
+          <div id="historyList" class="history-list"></div>
+          <div class="drawer-actions">
+            <button id="clearHistoryBtn" class="btn btn-small btn-ghost" type="button">
+              Clear History
+            </button>
+          </div>
+        </div>
+      </details>
+
+      <footer class="footer">
+        <span>Powered by <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano" target="_blank" rel="noopener noreferrer">Cohere Transcribe 2 Nano</a> (Apache 2.0) &amp; ONNX Runtime Web</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./js/app.js"></script>
+  </body>
+</html>
